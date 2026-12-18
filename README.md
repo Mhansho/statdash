@@ -57,6 +57,23 @@ uses — the report endpoint is authenticated with it.
 Each agent needs outgoing HTTP access to the hub. Nothing else is exposed on
 the agent; it only makes an outbound POST once a minute.
 
+## Everyday use
+
+After the installer finishes it drops a `statdash` command on your PATH, so
+you never have to type the script path again:
+
+```
+statdash            # make sure it is running, show status and URL
+statdash restart    # restart the service
+statdash logs       # last 50 log lines
+statdash stop       # stop and disable
+statdash uninstall  # remove the service and config
+```
+
+Bare `statdash` is the "just make it work" command: if the service is not
+running it starts it, then prints the version, role, state and the dashboard
+URL (hub) or the node name and hub URL (agent).
+
 ## Configuration
 
 `/etc/statdash/config.json` is written by the installer.
