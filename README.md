@@ -1,0 +1,122 @@
+# statdash
+
+A tiny, dependency-free server status dashboard. One file, two roles.
+
+![dashboard](screenshot.png)
+
+No agents to install, no database, no Docker. The hub is a single Python
+stdlib HTTP server; every monitored server runs the same file as an agent
+and pushes a small report once a minute.
+
+## How it works
+
+    agent ──── POST /report?id=web1&cpu=12&ram=48&disk=71&up=940&down=2200 ────> hub
+    browser ──── GET /  (HTTP Basic auth) ────────────────────────────────────────> hub
+
+- the **hub** keeps the latest report per node in memory and serves a page
+  that refreshes itself every 15 seconds
+- the **agent** reads `/proc/stat`, `/proc/meminfo`, `/proc/net/dev` and
+  `df`-equivalent syscalls, computes CPU / RAM / disk percentages and
+  network rates from consecutive samples, and POSTs them
+- a node is shown as **OFFLINE** when its last report is older than 180 seconds
+- both the page and the JSON endpoint require HTTP Basic auth
+
+## Requirements
+
+- Python 3.8 or newer (stdlib only — no pip installs)
+- systemd, and root to run the installer
+
+## Install the hub
+
+On the machine that will show the dashboard:
+
+```
+sudo python3 statdash.py
+```
+
+It asks for the dashboard port (press Enter to accept `8899`), a username
+and a password, then writes `/etc/statdash/config.json` (mode 600),
+installs and starts a systemd service.
+
+Open `http://<server-ip>:8899` and log in.
+
+## Install an agent
+
+On every machine you want to monitor:
+
+```
+sudo python3 statdash.py
+```
+
+Answer **agent**, then give it the hub URL (`http://1.2.3.4:8899`), a node
+name (defaults to the hostname) and the same username/password the hub
+uses — the report endpoint is authenticated with it.
+
+Each agent needs outgoing HTTP access to the hub. Nothing else is exposed on
+the agent; it only makes an outbound POST once a minute.
+
+## Configuration
+
+`/etc/statdash/config.json` is written by the installer.
+
+Hub:
+
+```json
+{
+  "role": "hub",
+  "port": 8899,
+  "user": "admin",
+  "password": "…",
+  "labels": {"web1": "Web Server"}
+}
+```
+
+`labels` is optional and only changes the display name on the page. If
+`user` is empty the dashboard is served without auth (not recommended).
+
+Agent:
+
+```json
+{
+  "role": "agent",
+  "hub": "http://1.2.3.4:8899",
+  "id": "web1",
+  "user": "admin",
+  "password": "…"
+}
+```
+
+## Manage the service
+
+```
+systemctl status statdash
+systemctl restart statdash
+journalctl -u statdash -f
+sudo python3 statdash.py --uninstall     # remove service + config
+```
+
+## Endpoints
+
+| method | path | auth | purpose |
+|---|---|---|---|
+| GET | `/` | Basic | the dashboard page |
+| GET | `/data` | Basic | JSON of the latest report per node |
+| POST | `/report?id=&cpu=&ram=&disk=&up=&down=` | Basic | agent → hub report |
+
+`up` and `down` are kilobytes per second.
+
+## Security notes
+
+- the agent endpoint is authenticated with the same Basic credentials as the
+  page; put the hub behind a TLS-terminating proxy (or a VPN / private
+  network) if you do not want credentials and readings travelling in clear
+  text
+- `/etc/statdash/config.json` is created mode 600 because it holds the
+  password
+- the hub is single-threaded by design (a handful of nodes is the target);
+  do not expose it to the open internet without putting something in front
+  of it
+
+## License
+
+MIT
