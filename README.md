@@ -31,7 +31,7 @@ and pushes a small report once a minute.
 On the machine that will show the dashboard:
 
 ```
-curl -fsSLO https://raw.githubusercontent.com/Mhanaho/statdash/main/statdash.py
+curl -fsSLO https://raw.githubusercontent.com/Mhansho/statdash/main/statdash.py
 sudo python3 statdash.py
 ```
 
@@ -46,7 +46,7 @@ Open `http://<server-ip>:8899` and log in.
 On every machine you want to monitor:
 
 ```
-curl -fsSLO https://raw.githubusercontent.com/Mhanaho/statdash/main/statdash.py
+curl -fsSLO https://raw.githubusercontent.com/Mhansho/statdash/main/statdash.py
 sudo python3 statdash.py
 ```
 
