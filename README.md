@@ -8,6 +8,19 @@ No agents to install, no database, no Docker. The hub is a single Python
 stdlib HTTP server; every monitored server runs the same file as an agent
 and pushes a small report once a minute.
 
+## Changelog
+
+### 0.0.2
+
+- the hub now uses `ThreadingHTTPServer`, so one slow or abandoned client can
+  no longer freeze the whole dashboard
+- the handler sets a 15 second socket `timeout`, so idle connections (port
+  scanners, half-open browsers) are dropped instead of being waited on forever
+
+### 0.0.1
+
+- first release: hub + agent in a single file
+
 ## How it works
 
     agent ──── POST /report?id=web1&cpu=12&ram=48&disk=71&up=940&down=2200 ────> hub

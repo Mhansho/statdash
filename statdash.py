@@ -30,11 +30,11 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "0.0.1"
+__version__ = "0.0.2"
 
 CONFIG_DIR = os.environ.get("STATDASH_DIR", "/etc/statdash")
 CONFIG_PATH = os.environ.get("STATDASH_CONFIG", os.path.join(CONFIG_DIR, "config.json"))
@@ -126,6 +126,8 @@ CFG = {}
 
 class HubHandler(BaseHTTPRequestHandler):
     server_version = "statdash/%s" % __version__
+    # Drop idle/abandoned clients instead of blocking the whole server on them.
+    timeout = 15
 
     def _authorized(self):
         user = str(CFG.get("user", "")).encode()
@@ -227,7 +229,7 @@ def run_hub():
     global CFG
     CFG = load_config()
     port = int(CFG.get("port", DEFAULT_PORT))
-    HTTPServer(("0.0.0.0", port), HubHandler).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0", port), HubHandler).serve_forever()
 
 
 # ------------------------------------------------------------------- agent
