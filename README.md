@@ -9,6 +9,16 @@ and pushes a small report once a minute.
 
 ## Changelog
 
+### 1.0.0
+
+- CPU / RAM / disk are now ring gauges with the percentage inside the
+  ring and the label (plus core count or used / total GB) beside it;
+  rings turn amber at 65% and red at 85%
+- dark / light mode toggle, remembered in the browser
+- still deliberately light for old hardware: one dependency-free page
+  (~5 KB), plain SVG rings, no libraries, fonts, images or animations,
+  and the same 15 second refresh
+
 ### 0.1.0
 
 Debug and hardening pass, with regression tests (`tests/test_statdash.py`):

@@ -72,6 +72,13 @@ class HubTest(unittest.TestCase):
         self.assertNotIn("</script><script>alert(1)", page)
         self.assertIn("\\u003c/script\\u003e", page)
         self.assertIn("statdash " + statdash.__version__, page)
+        # Ring gauges with the percentage inside, plus a persisted
+        # dark/light toggle; still one dependency-free page.
+        self.assertIn('class="ring"', page)
+        self.assertIn("stroke-dashoffset", page)
+        self.assertIn('id="theme"', page)
+        self.assertIn("statdash-theme", page)
+        self.assertNotIn("http://", page.split("<script>")[0])
 
     def raw(self, method, path, body=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)

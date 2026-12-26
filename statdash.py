@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "0.1.1"
+__version__ = "1.0.0"
 
 CONFIG_DIR = os.environ.get("STATDASH_DIR", "/etc/statdash")
 CONFIG_PATH = os.environ.get("STATDASH_CONFIG", os.path.join(CONFIG_DIR, "config.json"))
@@ -59,18 +59,36 @@ HTML_PAGE = """<!DOCTYPE html>
 <html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>statdash</title>
+<script>try{if(localStorage.getItem("statdash-theme")==="light")document.documentElement.dataset.theme="light";}catch(e){}</script>
 <style>
-body{background:#0a0e14;color:#e6edf3;font-family:sans-serif;margin:0;padding:12px}
-h1{font-size:22px;text-align:center}
-.card{border:1px solid #30363d;border-radius:12px;padding:12px;margin:12px auto;max-width:600px;background:#11161d}
+:root{--bg:#0a0e14;--card:#11161d;--text:#e6edf3;--muted:#8b949e;--border:#30363d;--track:#21262d;--accent:#58a6ff}
+html[data-theme="light"]{--bg:#f6f8fa;--card:#ffffff;--text:#1f2328;--muted:#656d76;--border:#d0d7de;--track:#eaeef2;--accent:#0969da}
+body{background:var(--bg);color:var(--text);font-family:sans-serif;margin:0;padding:12px}
+.top{display:flex;align-items:center;justify-content:center;gap:12px;max-width:600px;margin:0 auto}
+h1{font-size:22px;margin:10px 0}
+#theme{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:20px;padding:6px 14px;font-size:14px;cursor:pointer}
+.card{border:1px solid var(--border);border-radius:12px;padding:12px;margin:12px auto;max-width:600px;background:var(--card)}
 .on{color:#3fb950}.off{color:#f85149}
-.bar{height:10px;background:#21262d;border-radius:5px;overflow:hidden;margin:4px 0 8px 0}
-.fill{height:100%;background:#58a6ff}
-.big{font-size:28px;font-weight:bold}
-small{color:#8b949e}
-.net{font-size:15px;margin-top:6px}
+.big{font-size:28px;font-weight:bold;text-align:center}
+small{color:var(--muted)}
+.metrics{display:flex;flex-wrap:wrap;justify-content:space-around;gap:10px;margin-top:10px}
+.metric{display:flex;align-items:center;gap:8px}
+.mlabel{text-align:right}
+.mlabel b{display:block}
+.mlabel small{white-space:nowrap}
+.ring{position:relative;width:64px;height:64px;flex:none}
+.ring svg{width:64px;height:64px;transform:rotate(-90deg)}
+.ring circle{fill:none;stroke-width:7}
+.ring .track{stroke:var(--track)}
+.ring .value{stroke:var(--accent);stroke-linecap:round}
+.ring .warn{stroke:#d29922}
+.ring .danger{stroke:#f85149}
+.ring b{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:15px}
+.net{font-size:15px;margin-top:10px;text-align:center}
+.age{text-align:center}
+a{color:var(--muted)}
 </style></head><body>
-<h1>Server Status</h1>
+<div class="top"><h1>Server Status</h1><button id="theme" type="button"></button></div>
 <div id="box"><div class="card">loading...</div></div>
 <script>
 var LABELS=__LABELS__;
@@ -78,8 +96,13 @@ function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").repl
 function gb(v){return parseFloat(Number(v||0).toFixed(1));}
 function capacity(used,total){
   if(!total)return "";
-  if(used)return " ("+gb(used)+" / "+gb(total)+" GB)";
-  return " ("+gb(total)+" GB)";
+  if(used)return gb(used)+" / "+gb(total)+" GB";
+  return gb(total)+" GB";
+}
+function ring(val){
+  var c=163.4,off=(c*(1-val/100)).toFixed(1);
+  var cls=val>=85?"value danger":(val>=65?"value warn":"value");
+  return '<div class="ring"><svg viewBox="0 0 64 64"><circle class="track" cx="32" cy="32" r="26"/><circle class="'+cls+'" cx="32" cy="32" r="26" stroke-dasharray="'+c+'" stroke-dashoffset="'+off+'"/></svg><b>'+val+'%</b></div>';
 }
 function render(d,now){
   var keys=Object.keys(d).sort();
@@ -91,15 +114,18 @@ function render(d,now){
     var ok=age<__OFFLINE_AFTER__;
     var st=ok?'<span class="on">ONLINE</span>':'<span class="off">OFFLINE</span>';
     var name=esc(LABELS[sid]||sid);
-    h+='<div class="card"><div class="big">'+name+' '+st+'</div>';
+    h+='<div class="card"><div class="big">'+name+' '+st+'</div><div class="metrics">';
     var rows=[
-      ["cpu",v.cpu||0,v.cpu_cores?" ("+v.cpu_cores+(v.cpu_cores===1?" core":" cores")+")":""],
+      ["cpu",v.cpu||0,v.cpu_cores?v.cpu_cores+(v.cpu_cores===1?" core":" cores"):""],
       ["ram",v.ram||0,capacity(v.ram_used_gb,v.ram_total_gb)],
       ["disk",v.disk||0,capacity(v.disk_used_gb,v.disk_total_gb)]
     ];
-    for(var j=0;j<rows.length;j++){var k=rows[j][0],val=Math.max(0,Math.min(100,Number(rows[j][1])||0));h+='<div>'+k+' : '+val+'%'+rows[j][2]+'</div><div class="bar"><div class="fill" style="width:'+val+'%"></div></div>';}
-    h+='<div class="net">net up : '+(v.up||0)+' kbps | net down : '+(v.down||0)+' kbps</div>';
-    h+='<div><small>'+age+' sec ago</small></div></div>';
+    for(var j=0;j<rows.length;j++){
+      var val=Math.max(0,Math.min(100,Number(rows[j][1])||0));
+      h+='<div class="metric"><div class="mlabel"><b>'+rows[j][0]+'</b><small>'+(rows[j][2]||"&nbsp;")+'</small></div>'+ring(val)+'</div>';
+    }
+    h+='</div><div class="net">net up : '+(v.up||0)+' kbps | net down : '+(v.down||0)+' kbps</div>';
+    h+='<div class="age"><small>'+age+' sec ago</small></div></div>';
   }
   document.getElementById("box").innerHTML=h;
 }
@@ -113,17 +139,24 @@ function load(){
     }else if(x.readyState===4&&x.status===401){
       window.location.href="/";
     }else if(x.readyState===4&&lastData){
-      // Keep ageing the last known data so nodes turn OFFLINE even if
-      // the hub stops answering, instead of freezing on ONLINE.
       render(lastData,Date.now()/1000);
     }
   };
   x.send();
 }
+var themeBtn=document.getElementById("theme");
+function themeLabel(){themeBtn.textContent=document.documentElement.dataset.theme==="light"?"\u263e Dark":"\u2600 Light";}
+themeBtn.onclick=function(){
+  var next=document.documentElement.dataset.theme==="light"?"dark":"light";
+  document.documentElement.dataset.theme=next;
+  try{localStorage.setItem("statdash-theme",next);}catch(e){}
+  themeLabel();
+};
+themeLabel();
 load();
 setInterval(load,15000);
 </script>
-<p style="text-align:center"><small>statdash __VERSION__ · <a href="/logout" style="color:#8b949e">logout</a></small></p></body></html>
+<p style="text-align:center"><small>statdash __VERSION__ · <a href="/logout">logout</a></small></p></body></html>
 """
 
 # Shown instead of an HTTP Basic Auth challenge when a browser has no
@@ -133,13 +166,16 @@ LOGIN_PAGE = """<!DOCTYPE html>
 <html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>statdash login</title>
+<script>try{if(localStorage.getItem("statdash-theme")==="light")document.documentElement.dataset.theme="light";}catch(e){}</script>
 <style>
-body{background:#0a0e14;color:#e6edf3;font-family:sans-serif;margin:0;padding:12px}
-.card{border:1px solid #30363d;border-radius:12px;padding:20px;margin:60px auto;max-width:340px;background:#11161d}
+:root{--bg:#0a0e14;--card:#11161d;--text:#e6edf3;--muted:#8b949e;--border:#30363d;--accent:#58a6ff}
+html[data-theme="light"]{--bg:#f6f8fa;--card:#ffffff;--text:#1f2328;--muted:#656d76;--border:#d0d7de;--accent:#0969da}
+body{background:var(--bg);color:var(--text);font-family:sans-serif;margin:0;padding:12px}
+.card{border:1px solid var(--border);border-radius:12px;padding:20px;margin:60px auto;max-width:340px;background:var(--card)}
 h1{font-size:22px;text-align:center;margin-top:0}
-label{display:block;margin:14px 0 4px 0;color:#8b949e;font-size:14px}
-input{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #30363d;background:#0a0e14;color:#e6edf3;font-size:16px}
-button{width:100%;margin-top:20px;padding:11px;border:0;border-radius:8px;background:#58a6ff;color:#fff;font-size:16px;font-weight:bold}
+label{display:block;margin:14px 0 4px 0;color:var(--muted);font-size:14px}
+input{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:16px}
+button{width:100%;margin-top:20px;padding:11px;border:0;border-radius:8px;background:var(--accent);color:#fff;font-size:16px;font-weight:bold}
 .err{color:#f85149;text-align:center}
 </style></head><body>
 <div class="card"><h1>statdash</h1>
