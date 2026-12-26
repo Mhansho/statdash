@@ -10,6 +10,14 @@ and pushes a small report once a minute.
 
 ## Changelog
 
+### 0.0.3
+
+- each metric now shows the node's capacity next to its percentage:
+  CPU core count, and used / total GB for RAM and disk
+  (for example `cpu : 12% (1 core)`, `disk : 71% (14.2 / 20 GB)`)
+- agents report the new capacity fields; older agents keep working and
+  simply show percentages without capacities
+
 ### 0.0.2
 
 - the hub now uses `ThreadingHTTPServer`, so one slow or abandoned client can
@@ -23,7 +31,7 @@ and pushes a small report once a minute.
 
 ## How it works
 
-    agent ──── POST /report?id=web1&cpu=12&ram=48&disk=71&up=940&down=2200 ────> hub
+    agent ──── POST /report?id=web1&cpu=12&cpu_cores=1&ram=48&ram_used_gb=3.8&ram_total_gb=8&disk=71&disk_used_gb=14.2&disk_total_gb=20&up=940&down=2200 ────> hub
     browser ──── GET /  (HTTP Basic auth) ────────────────────────────────────────> hub
 
 - the **hub** keeps the latest report per node in memory and serves a page
@@ -133,9 +141,11 @@ sudo python3 statdash.py --uninstall     # remove service + config
 |---|---|---|---|
 | GET | `/` | Basic | the dashboard page |
 | GET | `/data` | Basic | JSON of the latest report per node |
-| POST | `/report?id=&cpu=&ram=&disk=&up=&down=` | Basic | agent → hub report |
+| POST | `/report?id=&cpu=&cpu_cores=&ram=&ram_used_gb=&ram_total_gb=&disk=&disk_used_gb=&disk_total_gb=&up=&down=` | Basic | agent → hub report |
 
-`up` and `down` are kilobytes per second.
+`up` and `down` are kilobytes per second. The capacity fields
+(`cpu_cores`, `*_used_gb`, `*_total_gb`) are optional; when present the
+dashboard shows them next to each percentage.
 
 ## Security notes
 

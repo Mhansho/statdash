@@ -34,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "0.0.2"
+__version__ = "0.0.3"
 
 CONFIG_DIR = os.environ.get("STATDASH_DIR", "/etc/statdash")
 CONFIG_PATH = os.environ.get("STATDASH_CONFIG", os.path.join(CONFIG_DIR, "config.json"))
@@ -67,6 +67,12 @@ small{color:#8b949e}
 <script>
 var LABELS=__LABELS__;
 function esc(s){return String(s).replace(/</g,"&lt;");}
+function gb(v){return parseFloat(Number(v||0).toFixed(1));}
+function capacity(used,total){
+  if(!total)return "";
+  if(used)return " ("+gb(used)+" / "+gb(total)+" GB)";
+  return " ("+gb(total)+" GB)";
+}
 function render(d,now){
   var keys=Object.keys(d).sort();
   if(!keys.length){document.getElementById("box").innerHTML='<div class="card">waiting...</div>';return;}
@@ -78,8 +84,12 @@ function render(d,now){
     var st=ok?'<span class="on">ONLINE</span>':'<span class="off">OFFLINE</span>';
     var name=esc(LABELS[sid]||sid);
     h+='<div class="card"><div class="big">'+name+' '+st+'</div>';
-    var arr=["cpu","ram","disk"];
-    for(var j=0;j<3;j++){var k=arr[j],val=v[k]||0;h+='<div>'+k+' : '+val+'%</div><div class="bar"><div class="fill" style="width:'+val+'%"></div></div>';}
+    var rows=[
+      ["cpu",v.cpu||0,v.cpu_cores?" ("+v.cpu_cores+(v.cpu_cores===1?" core":" cores")+")":""],
+      ["ram",v.ram||0,capacity(v.ram_used_gb,v.ram_total_gb)],
+      ["disk",v.disk||0,capacity(v.disk_used_gb,v.disk_total_gb)]
+    ];
+    for(var j=0;j<rows.length;j++){var k=rows[j][0],val=rows[j][1];h+='<div>'+k+' : '+val+'%'+rows[j][2]+'</div><div class="bar"><div class="fill" style="width:'+val+'%"></div></div>';}
     h+='<div class="net">net up : '+(v.up||0)+' kbps | net down : '+(v.down||0)+' kbps</div>';
     h+='<div><small>'+age+' sec ago</small></div></div>';
   }
@@ -189,8 +199,19 @@ class HubHandler(BaseHTTPRequestHandler):
             except ValueError:
                 return 0
 
+        def capacity(key):
+            try:
+                return round(max(0.0, float(query.get(key, ["0"])[0])), 2)
+            except ValueError:
+                return 0
+
         DATA[node_id] = {
             "cpu": num("cpu"), "ram": num("ram"), "disk": num("disk"),
+            "cpu_cores": rate("cpu_cores"),
+            "ram_used_gb": capacity("ram_used_gb"),
+            "ram_total_gb": capacity("ram_total_gb"),
+            "disk_used_gb": capacity("disk_used_gb"),
+            "disk_total_gb": capacity("disk_total_gb"),
             "up": rate("up"), "down": rate("down"), "ts": int(time.time()),
         }
 
@@ -258,24 +279,39 @@ def _read_net_bytes():
     return total_rx, total_tx
 
 
-def _read_mem_percent():
+def _read_cpu_cores():
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+def _read_mem():
+    """Return (percent used, used GiB, total GiB)."""
     info = {}
     with open("/proc/meminfo", "r", encoding="utf-8") as fh:
         for line in fh:
             key, _, rest = line.partition(":")
             info[key.strip()] = int(rest.split()[0])
-    total = info.get("MemTotal") or 0
-    available = info.get("MemAvailable", info.get("MemFree", 0))
-    if not total:
-        return 0
-    return int((total - available) * 100 / total)
+    total_kb = info.get("MemTotal") or 0
+    available_kb = info.get("MemAvailable", info.get("MemFree", 0))
+    if not total_kb:
+        return 0, 0, 0
+    used_kb = max(0, total_kb - available_kb)
+    percent = int(used_kb * 100 / total_kb)
+    return percent, used_kb / 1024 / 1024, total_kb / 1024 / 1024
 
 
-def _read_disk_percent(path="/"):
+def _read_disk(path="/"):
+    """Return (percent used, used GiB, total GiB)."""
     st = os.statvfs(path)
-    total = st.f_blocks or 1
-    used = st.f_blocks - st.f_bfree
-    return int(used * 100 / total)
+    total_blocks = st.f_blocks or 1
+    used_blocks = st.f_blocks - st.f_bfree
+    percent = int(used_blocks * 100 / total_blocks)
+    block_size = st.f_frsize or st.f_bsize
+    gib = 1024 ** 3
+    return (percent, used_blocks * block_size / gib,
+            total_blocks * block_size / gib)
 
 
 def collect_node_stats(state):
@@ -300,10 +336,17 @@ def collect_node_stats(state):
             down = max(0, int((rx - state["net_rx"]) * 8 / dt / 1000))
     state["net_time"], state["net_rx"], state["net_tx"] = now, rx, tx
 
+    ram, ram_used_gb, ram_total_gb = _read_mem()
+    disk, disk_used_gb, disk_total_gb = _read_disk()
     return {
         "cpu": cpu,
-        "ram": _read_mem_percent(),
-        "disk": _read_disk_percent(),
+        "cpu_cores": _read_cpu_cores(),
+        "ram": ram,
+        "ram_used_gb": round(ram_used_gb, 2),
+        "ram_total_gb": round(ram_total_gb, 2),
+        "disk": disk,
+        "disk_used_gb": round(disk_used_gb, 2),
+        "disk_total_gb": round(disk_total_gb, 2),
         "up": up,
         "down": down,
     }
@@ -326,8 +369,14 @@ def run_agent():
     while True:
         try:
             stats = collect_node_stats(state)
-            query = {"id": node_id, "cpu": stats["cpu"], "ram": stats["ram"],
-                     "disk": stats["disk"], "up": stats["up"], "down": stats["down"]}
+            query = {"id": node_id, "cpu": stats["cpu"],
+                     "cpu_cores": stats["cpu_cores"], "ram": stats["ram"],
+                     "ram_used_gb": stats["ram_used_gb"],
+                     "ram_total_gb": stats["ram_total_gb"],
+                     "disk": stats["disk"],
+                     "disk_used_gb": stats["disk_used_gb"],
+                     "disk_total_gb": stats["disk_total_gb"],
+                     "up": stats["up"], "down": stats["down"]}
             if token:
                 query["token"] = token
             url = "%s/report?%s" % (hub, urllib.parse.urlencode(query))
