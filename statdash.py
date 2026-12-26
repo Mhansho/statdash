@@ -21,6 +21,7 @@ starts it.  Managed commands:
 import argparse
 import base64
 import getpass
+import hashlib
 import hmac
 import json
 import math
@@ -33,11 +34,12 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 CONFIG_DIR = os.environ.get("STATDASH_DIR", "/etc/statdash")
 CONFIG_PATH = os.environ.get("STATDASH_CONFIG", os.path.join(CONFIG_DIR, "config.json"))
@@ -47,6 +49,8 @@ OFFLINE_AFTER = 180          # seconds without a report -> OFFLINE
 REPORT_EVERY = 60            # agent report interval
 MAX_NODES = 256              # bound hub memory if reports invent node ids
 MAX_REPORT_BODY = 65536      # reports are query-string only; bodies are drained
+SESSION_COOKIE = "statdash_session"
+SESSION_DAYS = 30
 
 
 # --------------------------------------------------------------- dashboard
@@ -106,6 +110,8 @@ function load(){
   x.onreadystatechange=function(){
     if(x.readyState===4&&x.status===200){
       try{lastData=JSON.parse(x.responseText);render(lastData,Date.now()/1000);}catch(e){}
+    }else if(x.readyState===4&&x.status===401){
+      window.location.href="/";
     }else if(x.readyState===4&&lastData){
       // Keep ageing the last known data so nodes turn OFFLINE even if
       // the hub stops answering, instead of freezing on ONLINE.
@@ -117,7 +123,34 @@ function load(){
 load();
 setInterval(load,15000);
 </script>
-<p style="text-align:center"><small>statdash __VERSION__</small></p></body></html>
+<p style="text-align:center"><small>statdash __VERSION__ · <a href="/logout" style="color:#8b949e">logout</a></small></p></body></html>
+"""
+
+# Shown instead of an HTTP Basic Auth challenge when a browser has no
+# session yet: in-app browsers (e.g. Telegram's) often never display the
+# Basic Auth prompt and just show the bare 401 page.
+LOGIN_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>statdash login</title>
+<style>
+body{background:#0a0e14;color:#e6edf3;font-family:sans-serif;margin:0;padding:12px}
+.card{border:1px solid #30363d;border-radius:12px;padding:20px;margin:60px auto;max-width:340px;background:#11161d}
+h1{font-size:22px;text-align:center;margin-top:0}
+label{display:block;margin:14px 0 4px 0;color:#8b949e;font-size:14px}
+input{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #30363d;background:#0a0e14;color:#e6edf3;font-size:16px}
+button{width:100%;margin-top:20px;padding:11px;border:0;border-radius:8px;background:#58a6ff;color:#fff;font-size:16px;font-weight:bold}
+.err{color:#f85149;text-align:center}
+</style></head><body>
+<div class="card"><h1>statdash</h1>
+__ERROR__
+<form method="post" action="/login">
+<label for="user">Username</label>
+<input id="user" name="user" autocomplete="username" autocapitalize="none" required>
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required>
+<button type="submit">Log in</button>
+</form></div></body></html>
 """
 
 
@@ -160,9 +193,18 @@ class HubHandler(BaseHTTPRequestHandler):
     # Drop idle/abandoned clients instead of blocking the whole server on them.
     timeout = 15
 
+    def _credentials(self):
+        return str(CFG.get("user", "")), str(CFG.get("password", ""))
+
+    def _check_credentials(self, got_user, got_password):
+        user, password = self._credentials()
+        return (hmac.compare_digest(got_user.encode(), user.encode())
+                and hmac.compare_digest(got_password.encode(),
+                                        password.encode()))
+
     def _authorized(self):
-        user = str(CFG.get("user", "")).encode()
-        password = str(CFG.get("password", "")).encode()
+        """HTTP Basic Auth, as agents have always used for /report."""
+        user, _password = self._credentials()
         if not user:
             return True
         scheme, _, credentials = self.headers.get("Authorization", "").partition(" ")
@@ -175,16 +217,77 @@ class HubHandler(BaseHTTPRequestHandler):
         if b":" not in raw:
             return False
         got_user, _, got_password = raw.partition(b":")
-        return (hmac.compare_digest(got_user, user)
-                and hmac.compare_digest(got_password, password))
+        user_b, password_b = user.encode(), _password.encode()
+        return (hmac.compare_digest(got_user, user_b)
+                and hmac.compare_digest(got_password, password_b))
 
-    def _send(self, status, body=b"", content_type="text/plain; charset=utf-8"):
+    def _session_token(self, expiry):
+        # Signed with a key derived from the credentials, so changing the
+        # password invalidates every existing session and no server-side
+        # session storage is needed.
+        user, password = self._credentials()
+        key = hashlib.sha256(
+            ("statdash\0%s\0%s" % (user, password)).encode()).digest()
+        signature = hmac.new(key, str(expiry).encode(),
+                             hashlib.sha256).hexdigest()
+        return "%d.%s" % (expiry, signature)
+
+    def _has_session(self):
+        user, _password = self._credentials()
+        if not user:
+            return True
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except Exception:
+            return False
+        morsel = cookie.get(SESSION_COOKIE)
+        if morsel is None:
+            return False
+        expiry_text, _, _signature = morsel.value.partition(".")
+        try:
+            expiry = int(expiry_text)
+        except ValueError:
+            return False
+        if expiry < int(time.time()):
+            return False
+        return hmac.compare_digest(morsel.value, self._session_token(expiry))
+
+    def _authorized_browser(self):
+        """Dashboard access: Basic Auth still works, or a login session."""
+        return self._authorized() or self._has_session()
+
+    def _session_cookie_header(self, value, max_age):
+        parts = ["%s=%s" % (SESSION_COOKIE, value), "Path=/", "HttpOnly",
+                 "SameSite=Lax", "Max-Age=%d" % max_age]
+        # Only mark Secure behind an HTTPS proxy; on plain http://IP:port
+        # a Secure cookie would never be sent back.
+        if self.headers.get("X-Forwarded-Proto", "").lower() == "https":
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _send(self, status, body=b"", content_type="text/plain; charset=utf-8",
+              headers=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         if body:
             self.wfile.write(body)
+
+    def _redirect(self, location, headers=None):
+        merged = {"Location": location}
+        merged.update(headers or {})
+        self._send(303, b"", headers=merged)
+
+    def _login_page(self, error=False):
+        message = ('<p class="err">Wrong username or password.</p>'
+                   if error else "")
+        page = LOGIN_PAGE.replace("__ERROR__", message)
+        self._send(401 if error else 200, page.encode(),
+                   "text/html; charset=utf-8")
 
     def _need_auth(self):
         self.send_response(401)
@@ -194,27 +297,56 @@ class HubHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"401 Unauthorized\n")
 
-    def _drain_body(self):
-        """Read and discard a report body; return False if it is unusable."""
+    def _read_body(self, maximum):
+        """Read a request body up to `maximum` bytes, or None if unusable."""
         raw_length = self.headers.get("Content-Length")
         if raw_length is None:
-            return True
+            return b""
         try:
             length = int(raw_length)
         except ValueError:
-            return False
-        if length < 0 or length > MAX_REPORT_BODY:
-            return False
+            return None
+        if length < 0 or length > maximum:
+            return None
+        chunks = []
         remaining = length
         while remaining:
             chunk = self.rfile.read(min(8192, remaining))
             if not chunk:
-                return False
+                return None
+            chunks.append(chunk)
             remaining -= len(chunk)
-        return True
+        return b"".join(chunks)
+
+    def _drain_body(self):
+        """Read and discard a report body; return False if it is unusable."""
+        return self._read_body(MAX_REPORT_BODY) is not None
+
+    def _do_login(self):
+        user, _password = self._credentials()
+        if not user:
+            self._redirect("/")
+            return
+        body = self._read_body(8192)
+        if body is None:
+            self._send(413, b"413 Payload Too Large\n")
+            return
+        form = urllib.parse.parse_qs(body.decode("utf-8", "replace"),
+                                     keep_blank_values=True)
+        if not self._check_credentials(form.get("user", [""])[0],
+                                       form.get("password", [""])[0]):
+            self._login_page(error=True)
+            return
+        max_age = SESSION_DAYS * 24 * 60 * 60
+        token = self._session_token(int(time.time()) + max_age)
+        self._redirect("/", headers={
+            "Set-Cookie": self._session_cookie_header(token, max_age)})
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/login":
+            self._do_login()
+            return
         if parsed.path != "/report":
             self._send(404, b"404 Not Found\n")
             return
@@ -277,19 +409,29 @@ class HubHandler(BaseHTTPRequestHandler):
         self._send(200, b"ok")
 
     def do_GET(self):
-        if not self._authorized():
-            self._need_auth()
+        path = urllib.parse.urlparse(self.path).path
+
+        if path == "/logout":
+            self._redirect("/", headers={
+                "Set-Cookie": self._session_cookie_header("", 0)})
+            return
+        if path not in ("/", "/data"):
+            self._send(404, b"404 Not Found\n")
+            return
+        if not self._authorized_browser():
+            if path == "/data":
+                # The dashboard script sends the browser back to "/",
+                # which shows the login form.
+                self._send(401, b"401 Unauthorized\n")
+            else:
+                self._login_page()
             return
 
-        path = urllib.parse.urlparse(self.path).path
         if path == "/data":
             with DATA_LOCK:
                 snapshot = {key: dict(value) for key, value in DATA.items()}
             self._send(200, json.dumps(snapshot).encode(),
                        "application/json")
-            return
-        if path != "/":
-            self._send(404, b"404 Not Found\n")
             return
 
         labels = CFG.get("labels")

@@ -1,4 +1,5 @@
 import base64
+import http.client
 import importlib.util
 import json
 import pathlib
@@ -71,6 +72,63 @@ class HubTest(unittest.TestCase):
         self.assertNotIn("</script><script>alert(1)", page)
         self.assertIn("\\u003c/script\\u003e", page)
         self.assertIn("statdash " + statdash.__version__, page)
+
+    def raw(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read().decode()
+        result = (resp.status, dict(resp.getheaders()), data)
+        conn.close()
+        return result
+
+    def test_login_form_flow(self):
+        # No Basic Auth challenge: in-app browsers show the form instead
+        # of a bare 401.
+        status, headers, page = self.raw("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertNotIn("WWW-Authenticate", headers)
+        self.assertIn('action="/login"', page)
+
+        status, _headers, page = self.raw(
+            "POST", "/login", body="user=admin&password=wrong",
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 401)
+        self.assertIn("Wrong username or password", page)
+
+        status, headers, _page = self.raw(
+            "POST", "/login", body="user=admin&password=secret",
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 303)
+        cookie = headers["Set-Cookie"].split(";")[0]
+        self.assertIn("HttpOnly", headers["Set-Cookie"])
+
+        status, _headers, page = self.raw("GET", "/", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        self.assertIn("Server Status", page)
+        status, _headers, _body = self.raw(
+            "GET", "/data", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+
+        # A browser session alone must not authorize agent reports;
+        # agents keep using Basic Auth exactly as before.
+        status, _headers, _body = self.raw(
+            "POST", "/report?id=web1&cpu=1", body=b"",
+            headers={"Cookie": cookie})
+        self.assertEqual(status, 401)
+        status, _body = self.request("/report?id=web1&cpu=1", data=b"")
+        self.assertEqual(status, 200)
+
+        # Tampered cookie falls back to the login form.
+        status, _headers, page = self.raw(
+            "GET", "/", headers={"Cookie": cookie + "x"})
+        self.assertEqual(status, 200)
+        self.assertIn('action="/login"', page)
+
+        status, headers, _page = self.raw(
+            "GET", "/logout", headers={"Cookie": cookie})
+        self.assertEqual(status, 303)
+        self.assertIn("Max-Age=0", headers["Set-Cookie"])
 
     def test_oversized_report_body_is_rejected(self):
         status, _ = self.request(
