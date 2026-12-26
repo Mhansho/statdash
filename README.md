@@ -2,13 +2,36 @@
 
 A tiny, dependency-free server status dashboard. One file, two roles.
 
-![dashboard](screenshot.png)
 
 No agents to install, no database, no Docker. The hub is a single Python
 stdlib HTTP server; every monitored server runs the same file as an agent
 and pushes a small report once a minute.
 
 ## Changelog
+
+### 0.1.0
+
+Debug and hardening pass, with regression tests (`tests/test_statdash.py`):
+
+- hub: reject non-finite report values (`nan`/`inf` previously broke the
+  JSON feed), bound report bodies and the number of nodes kept in memory,
+  guard the shared node table with a lock, return real 404s for unknown
+  paths, accept `/data` with a query string, treat the Basic auth scheme
+  case-insensitively, compare the optional token in constant time, and
+  escape node names/labels so they cannot break out of the page script
+- dashboard: keep ageing the last known data when the hub stops answering
+  so nodes still turn OFFLINE instead of freezing on ONLINE, clamp bar
+  widths and ages, and show the running version
+- agent: prime the CPU/network counters so the first report is real
+  instead of 0, stop double-counting guest CPU time, tolerate malformed
+  `/proc` lines, send credentials even with an empty password, and keep
+  the one-minute schedule from drifting when the hub is slow
+- installer/config: write the config atomically with mode 600 from the
+  start, quote systemd `ExecStart` paths (spaces and `%`), never overwrite
+  an unrelated `/usr/local/bin/statdash`, remove our command on uninstall,
+  validate the hub port/username and agent hub URL, report service-control
+  failures with a non-zero exit, and fail with a clear message on a
+  missing or invalid config instead of a traceback
 
 ### 0.0.3
 
@@ -155,9 +178,14 @@ dashboard shows them next to each percentage.
   text
 - `/etc/statdash/config.json` is created mode 600 because it holds the
   password
-- the hub is single-threaded by design (a handful of nodes is the target);
-  do not expose it to the open internet without putting something in front
-  of it
+- the hub is a small threaded server meant for a handful of nodes; do not
+  expose it to the open internet without putting something in front of it
+
+## Tests
+
+```
+python3 -m unittest discover -s tests -v
+```
 
 ## License
 

@@ -23,10 +23,13 @@ import base64
 import getpass
 import hmac
 import json
+import math
 import os
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -34,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "0.0.3"
+__version__ = "0.1.0"
 
 CONFIG_DIR = os.environ.get("STATDASH_DIR", "/etc/statdash")
 CONFIG_PATH = os.environ.get("STATDASH_CONFIG", os.path.join(CONFIG_DIR, "config.json"))
@@ -42,7 +45,8 @@ SERVICE_NAME = "statdash"
 DEFAULT_PORT = 8899
 OFFLINE_AFTER = 180          # seconds without a report -> OFFLINE
 REPORT_EVERY = 60            # agent report interval
-DEFAULT_HUB_PORT_NOTE = "8999"
+MAX_NODES = 256              # bound hub memory if reports invent node ids
+MAX_REPORT_BODY = 65536      # reports are query-string only; bodies are drained
 
 
 # --------------------------------------------------------------- dashboard
@@ -66,7 +70,7 @@ small{color:#8b949e}
 <div id="box"><div class="card">loading...</div></div>
 <script>
 var LABELS=__LABELS__;
-function esc(s){return String(s).replace(/</g,"&lt;");}
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
 function gb(v){return parseFloat(Number(v||0).toFixed(1));}
 function capacity(used,total){
   if(!total)return "";
@@ -79,8 +83,8 @@ function render(d,now){
   var h="";
   for(var i=0;i<keys.length;i++){
     var sid=keys[i],v=d[sid];
-    var age=Math.floor(now-v.ts);
-    var ok=age<180;
+    var age=Math.max(0,Math.floor(now-(v.ts||now)));
+    var ok=age<__OFFLINE_AFTER__;
     var st=ok?'<span class="on">ONLINE</span>':'<span class="off">OFFLINE</span>';
     var name=esc(LABELS[sid]||sid);
     h+='<div class="card"><div class="big">'+name+' '+st+'</div>';
@@ -89,18 +93,23 @@ function render(d,now){
       ["ram",v.ram||0,capacity(v.ram_used_gb,v.ram_total_gb)],
       ["disk",v.disk||0,capacity(v.disk_used_gb,v.disk_total_gb)]
     ];
-    for(var j=0;j<rows.length;j++){var k=rows[j][0],val=rows[j][1];h+='<div>'+k+' : '+val+'%'+rows[j][2]+'</div><div class="bar"><div class="fill" style="width:'+val+'%"></div></div>';}
+    for(var j=0;j<rows.length;j++){var k=rows[j][0],val=Math.max(0,Math.min(100,Number(rows[j][1])||0));h+='<div>'+k+' : '+val+'%'+rows[j][2]+'</div><div class="bar"><div class="fill" style="width:'+val+'%"></div></div>';}
     h+='<div class="net">net up : '+(v.up||0)+' kbps | net down : '+(v.down||0)+' kbps</div>';
     h+='<div><small>'+age+' sec ago</small></div></div>';
   }
   document.getElementById("box").innerHTML=h;
 }
+var lastData=null;
 function load(){
   var x=new XMLHttpRequest();
   x.open("GET","/data",true);
   x.onreadystatechange=function(){
     if(x.readyState===4&&x.status===200){
-      try{render(JSON.parse(x.responseText),Date.now()/1000);}catch(e){}
+      try{lastData=JSON.parse(x.responseText);render(lastData,Date.now()/1000);}catch(e){}
+    }else if(x.readyState===4&&lastData){
+      // Keep ageing the last known data so nodes turn OFFLINE even if
+      // the hub stops answering, instead of freezing on ONLINE.
+      render(lastData,Date.now()/1000);
     }
   };
   x.send();
@@ -108,7 +117,7 @@ function load(){
 load();
 setInterval(load,15000);
 </script>
-<p style="text-align:center"><small>statdash</small></p></body></html>
+<p style="text-align:center"><small>statdash __VERSION__</small></p></body></html>
 """
 
 
@@ -120,17 +129,29 @@ def load_config():
 
 
 def save_config(cfg):
-    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-    tmp = CONFIG_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, indent=2)
-    os.chmod(tmp, 0o600)          # holds the dashboard password
-    os.replace(tmp, CONFIG_PATH)
+    directory = os.path.dirname(os.path.abspath(CONFIG_PATH))
+    os.makedirs(directory, exist_ok=True)
+    # Create the temp file mode 600 from the start: it holds the password,
+    # so there must be no window where it exists with wider permissions.
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, CONFIG_PATH)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # --------------------------------------------------------------------- hub
 
 DATA = {}
+DATA_LOCK = threading.Lock()
 CFG = {}
 
 
@@ -144,11 +165,11 @@ class HubHandler(BaseHTTPRequestHandler):
         password = str(CFG.get("password", "")).encode()
         if not user:
             return True
-        hdr = self.headers.get("Authorization", "")
-        if not hdr.startswith("Basic "):
+        scheme, _, credentials = self.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() != "basic" or not credentials.strip():
             return False
         try:
-            raw = base64.b64decode(hdr[6:].strip(), validate=True)
+            raw = base64.b64decode(credentials.strip(), validate=True)
         except Exception:
             return False
         if b":" not in raw:
@@ -157,90 +178,132 @@ class HubHandler(BaseHTTPRequestHandler):
         return (hmac.compare_digest(got_user, user)
                 and hmac.compare_digest(got_password, password))
 
+    def _send(self, status, body=b"", content_type="text/plain; charset=utf-8"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
     def _need_auth(self):
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="statdash", charset="UTF-8"')
         self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", "17")
         self.end_headers()
         self.wfile.write(b"401 Unauthorized\n")
+
+    def _drain_body(self):
+        """Read and discard a report body; return False if it is unusable."""
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            return True
+        try:
+            length = int(raw_length)
+        except ValueError:
+            return False
+        if length < 0 or length > MAX_REPORT_BODY:
+            return False
+        remaining = length
+        while remaining:
+            chunk = self.rfile.read(min(8192, remaining))
+            if not chunk:
+                return False
+            remaining -= len(chunk)
+        return True
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path != "/report":
-            self.send_response(404)
-            self.end_headers()
+            self._send(404, b"404 Not Found\n")
             return
-
+        if not self._drain_body():
+            self._send(413, b"413 Payload Too Large\n")
+            return
         if not self._authorized():
             self._need_auth()
             return
 
-        query = urllib.parse.parse_qs(parsed.query)
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
         # optional shared token: only enforced when the hub config sets one
         want_token = CFG.get("token")
-        if want_token and query.get("token", [""])[0] != want_token:
-            self.send_response(403)
-            self.end_headers()
+        if want_token and not hmac.compare_digest(
+                query.get("token", [""])[0], str(want_token)):
+            self._send(403, b"403 Forbidden\n")
             return
 
-        node_id = query.get("id", ["unknown"])[0][:32]
+        node_id = "".join(
+            ch for ch in query.get("id", [""])[0].strip()[:32]
+            if ch.isprintable()) or "unknown"
+
+        def finite_float(key):
+            try:
+                value = float(query.get(key, ["0"])[0])
+            except (TypeError, ValueError):
+                return 0.0
+            return value if math.isfinite(value) else 0.0
 
         def num(key):
-            try:
-                value = int(float(query.get(key, ["0"])[0]))
-            except ValueError:
-                return 0
-            return max(0, min(100, value))
+            return max(0, min(100, int(finite_float(key))))
 
-        def rate(key):
-            try:
-                return max(0, int(float(query.get(key, ["0"])[0])))
-            except ValueError:
-                return 0
+        def rate(key, maximum=10 ** 9):
+            return max(0, min(maximum, int(finite_float(key))))
 
         def capacity(key):
-            try:
-                return round(max(0.0, float(query.get(key, ["0"])[0])), 2)
-            except ValueError:
-                return 0
+            return round(max(0.0, min(10 ** 7, finite_float(key))), 2)
 
-        DATA[node_id] = {
+        report = {
             "cpu": num("cpu"), "ram": num("ram"), "disk": num("disk"),
-            "cpu_cores": rate("cpu_cores"),
+            "cpu_cores": rate("cpu_cores", maximum=100000),
             "ram_used_gb": capacity("ram_used_gb"),
             "ram_total_gb": capacity("ram_total_gb"),
             "disk_used_gb": capacity("disk_used_gb"),
             "disk_total_gb": capacity("disk_total_gb"),
             "up": rate("up"), "down": rate("down"), "ts": int(time.time()),
         }
+        with DATA_LOCK:
+            if node_id not in DATA and len(DATA) >= MAX_NODES:
+                stale = [key for key, value in DATA.items()
+                         if report["ts"] - value.get("ts", 0) > OFFLINE_AFTER]
+                for key in stale:
+                    del DATA[key]
+            if node_id not in DATA and len(DATA) >= MAX_NODES:
+                self._send(503, b"503 Too Many Nodes\n")
+                return
+            DATA[node_id] = report
 
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"ok")
+        self._send(200, b"ok")
 
     def do_GET(self):
         if not self._authorized():
             self._need_auth()
             return
 
-        if self.path == "/data":
-            body = json.dumps(DATA).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/data":
+            with DATA_LOCK:
+                snapshot = {key: dict(value) for key, value in DATA.items()}
+            self._send(200, json.dumps(snapshot).encode(),
+                       "application/json")
+            return
+        if path != "/":
+            self._send(404, b"404 Not Found\n")
             return
 
-        labels = CFG.get("labels") or {}
-        page = HTML_PAGE.replace("__LABELS__", json.dumps(labels))
-        body = page.encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        labels = CFG.get("labels")
+        if not isinstance(labels, dict):
+            labels = {}
+        # Escape characters that could break out of the <script> block.
+        labels_json = (json.dumps(labels)
+                       .replace("&", "\\u0026")
+                       .replace("<", "\\u003c")
+                       .replace(">", "\\u003e"))
+        page = (HTML_PAGE.replace("__LABELS__", labels_json)
+                .replace("__OFFLINE_AFTER__", str(OFFLINE_AFTER))
+                .replace("__VERSION__", __version__))
+        self._send(200, page.encode(), "text/html; charset=utf-8")
 
     def log_message(self, fmt, *args):
         pass
@@ -249,7 +312,14 @@ class HubHandler(BaseHTTPRequestHandler):
 def run_hub():
     global CFG
     CFG = load_config()
-    port = int(CFG.get("port", DEFAULT_PORT))
+    try:
+        port = int(CFG.get("port", DEFAULT_PORT))
+    except (TypeError, ValueError):
+        sys.exit("invalid hub port in config: %r" % (CFG.get("port"),))
+    if not 1 <= port <= 65535:
+        sys.exit("invalid hub port in config: %r" % (port,))
+    print("statdash hub %s listening on port %d" % (__version__, port),
+          flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), HubHandler).serve_forever()
 
 
@@ -259,8 +329,12 @@ def _read_cpu_times():
     with open("/proc/stat", "r", encoding="utf-8") as fh:
         fields = fh.readline().split()[1:]
     values = [int(x) for x in fields]
+    if len(values) < 4:
+        raise ValueError("unexpected /proc/stat format")
     idle = values[3] + (values[4] if len(values) > 4 else 0)
-    return sum(values), idle
+    # guest/guest_nice (fields 9-10) are already counted in user/nice,
+    # so summing every field would double-count them.
+    return sum(values[:8]), idle
 
 
 def _read_net_bytes():
@@ -274,8 +348,11 @@ def _read_net_bytes():
                 continue
             cols = data.split()
             if len(cols) >= 9:
-                total_rx += int(cols[0])
-                total_tx += int(cols[8])
+                try:
+                    total_rx += int(cols[0])
+                    total_tx += int(cols[8])
+                except ValueError:
+                    continue
     return total_rx, total_tx
 
 
@@ -292,12 +369,18 @@ def _read_mem():
     with open("/proc/meminfo", "r", encoding="utf-8") as fh:
         for line in fh:
             key, _, rest = line.partition(":")
-            info[key.strip()] = int(rest.split()[0])
+            parts = rest.split()
+            if not parts:
+                continue
+            try:
+                info[key.strip()] = int(parts[0])
+            except ValueError:
+                continue
     total_kb = info.get("MemTotal") or 0
     available_kb = info.get("MemAvailable", info.get("MemFree", 0))
     if not total_kb:
         return 0, 0, 0
-    used_kb = max(0, total_kb - available_kb)
+    used_kb = max(0, min(total_kb, total_kb - available_kb))
     percent = int(used_kb * 100 / total_kb)
     return percent, used_kb / 1024 / 1024, total_kb / 1024 / 1024
 
@@ -306,7 +389,7 @@ def _read_disk(path="/"):
     """Return (percent used, used GiB, total GiB)."""
     st = os.statvfs(path)
     total_blocks = st.f_blocks or 1
-    used_blocks = st.f_blocks - st.f_bfree
+    used_blocks = max(0, min(total_blocks, st.f_blocks - st.f_bfree))
     percent = int(used_blocks * 100 / total_blocks)
     block_size = st.f_frsize or st.f_bsize
     gib = 1024 ** 3
@@ -324,6 +407,7 @@ def collect_node_stats(state):
         d_total = total - state["cpu_total"]
         d_idle = idle - state["cpu_idle"]
         if d_total > 0:
+            d_idle = max(0, min(d_total, d_idle))
             cpu = max(0, min(100, int(100 * (d_total - d_idle) / d_total)))
     state["cpu_total"], state["cpu_idle"] = total, idle
 
@@ -354,18 +438,32 @@ def collect_node_stats(state):
 
 def run_agent():
     cfg = load_config()
+    if not cfg.get("hub"):
+        sys.exit("agent config is missing the hub URL")
     hub = str(cfg["hub"]).rstrip("/")
     node_id = cfg.get("id") or socket.gethostname()
     token = cfg.get("token", "")
     state = {}
 
     auth_header = None
-    if cfg.get("user") and cfg.get("password"):
-        blob = ("%s:%s" % (cfg["user"], cfg["password"])).encode()
+    if cfg.get("user"):
+        # Send credentials even with an empty password: a hub configured
+        # that way still expects the Authorization header.
+        blob = ("%s:%s" % (cfg["user"], cfg.get("password", ""))).encode()
         auth_header = "Basic " + base64.b64encode(blob).decode()
 
-    print("statdash agent -> %s  (id=%s)" % (hub, node_id), flush=True)
+    print("statdash agent %s -> %s  (id=%s)" % (__version__, hub, node_id),
+          flush=True)
 
+    # Prime the CPU/network counters so the first report already carries
+    # real rates instead of a misleading 0% / 0 kbps for a whole minute.
+    try:
+        collect_node_stats(state)
+        time.sleep(1)
+    except Exception as exc:
+        print("initial sample failed: %s" % exc, flush=True)
+
+    next_report = time.monotonic()
     while True:
         try:
             stats = collect_node_stats(state)
@@ -389,7 +487,14 @@ def run_agent():
                   % (stats["cpu"], stats["ram"], stats["disk"]), flush=True)
         except Exception as exc:                       # keep trying forever
             print("report failed: %s" % exc, flush=True)
-        time.sleep(REPORT_EVERY)
+        # Schedule from a monotonic clock so a slow hub does not make the
+        # reporting interval drift ever longer.
+        next_report += REPORT_EVERY
+        delay = next_report - time.monotonic()
+        if delay <= 0:
+            next_report = time.monotonic()
+            delay = REPORT_EVERY
+        time.sleep(delay)
 
 
 # -------------------------------------------------------------- installer
@@ -400,6 +505,13 @@ def ask(prompt, default=None):
     return value or (default or "")
 
 
+def _systemd_quote(value):
+    """Quote one ExecStart argument for systemd (spaces, %, quotes)."""
+    escaped = (str(value).replace("\\", "\\\\").replace('"', '\\"')
+               .replace("%", "%%"))
+    return '"%s"' % escaped
+
+
 def systemd_unit(role):
     script = os.path.abspath(__file__)
     # Resolve a concrete interpreter now: a service must not depend on
@@ -408,7 +520,7 @@ def systemd_unit(role):
     # Prefer the system interpreter when the installer ran inside a venv:
     # a service must not depend on some unrelated virtualenv staying put.
     for candidate in ("/usr/bin/python3", "/usr/local/bin/python3"):
-        if os.path.exists(candidate):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             interpreter = candidate
             break
     return (
@@ -423,7 +535,7 @@ def systemd_unit(role):
         "RestartSec=5\n\n"
         "[Install]\n"
         "WantedBy=multi-user.target\n"
-    ) % (role, interpreter, script)
+    ) % (role, _systemd_quote(interpreter), _systemd_quote(script))
 
 
 def install_service(role):
@@ -436,24 +548,46 @@ def install_service(role):
     print("\nservice %s installed and running" % SERVICE_NAME)
 
 
+COMMAND_PATH = "/usr/local/bin/statdash"
+
+
+def _command_is_ours(target=COMMAND_PATH):
+    """True if the statdash command is a link/wrapper this installer made."""
+    if os.path.islink(target):
+        return os.path.basename(os.readlink(target)) == "statdash.py"
+    if os.path.isfile(target):
+        try:
+            with open(target, "r", encoding="utf-8", errors="ignore") as fh:
+                return "statdash control wrapper" in fh.read(4096)
+        except OSError:
+            return False
+    return False
+
+
 def install_command():
     """Drop a `statdash` command on PATH so the user never needs the path again."""
     script = os.path.abspath(__file__)
-    target = "/usr/local/bin/statdash"
+    target = COMMAND_PATH
+
+    if os.path.lexists(target) and not _command_is_ours(target):
+        print("warning: %s already exists and was not created by statdash; "
+              "leaving it untouched" % target)
+        return
 
     # Prefer a plain symlink: it keeps the script's own shebang and survives
     # the interpreter being swapped later. Fall back to a wrapper if /usr/local
     # is not writable for some reason.
     try:
-        if os.path.islink(target) or os.path.exists(target):
+        if os.path.lexists(target):
             os.remove(target)
         os.symlink(script, target)
     except OSError:
         wrapper = (
             "#!/bin/sh\n"
             "# statdash control wrapper (generated by the installer)\n"
-            'exec %s "%s" "$@"\n'
-        ) % (sys.executable, script)
+            'exec "%s" "%s" "$@"\n'
+        ) % (sys.executable.replace('"', '\\"'),
+             script.replace('"', '\\"'))
         with open(target, "w", encoding="utf-8") as fh:
             fh.write(wrapper)
         os.chmod(target, 0o755)
@@ -461,9 +595,19 @@ def install_command():
     print("command installed: %s" % target)
 
 
+def _systemctl(*args):
+    try:
+        return subprocess.run(["systemctl"] + list(args),
+                              capture_output=True, text=True)
+    except OSError as exc:
+        print("could not run systemctl: %s" % exc)
+        return None
+
+
 def service_state():
-    result = subprocess.run(["systemctl", "is-active", SERVICE_NAME],
-                            capture_output=True, text=True)
+    result = _systemctl("is-active", SERVICE_NAME)
+    if result is None:
+        return "unknown"
     return result.stdout.strip() or "unknown"
 
 
@@ -476,16 +620,22 @@ def control(action="status"):
 
     cfg = load_config()
     role = cfg.get("role", "?")
+    result = None
 
     if action in ("start", "up"):
-        subprocess.run(["systemctl", "enable", "--now", SERVICE_NAME])
+        result = _systemctl("enable", "--now", SERVICE_NAME)
     elif action == "stop":
-        subprocess.run(["systemctl", "disable", "--now", SERVICE_NAME])
+        result = _systemctl("disable", "--now", SERVICE_NAME)
     elif action == "restart":
-        subprocess.run(["systemctl", "restart", SERVICE_NAME])
+        result = _systemctl("restart", SERVICE_NAME)
     elif action == "logs":
-        subprocess.run(["journalctl", "-u", SERVICE_NAME, "-n", "50", "--no-pager"])
-        return 0
+        try:
+            result = subprocess.run(
+                ["journalctl", "-u", SERVICE_NAME, "-n", "50", "--no-pager"])
+        except OSError as exc:
+            print("could not run journalctl: %s" % exc)
+            return 1
+        return result.returncode
     elif action not in ("status",):
         print("usage: statdash [start|stop|restart|status|logs|uninstall]")
         return 2
@@ -495,7 +645,7 @@ def control(action="status"):
     # `statdash` on its own should leave the service running, not just report it.
     if action == "status" and state != "active":
         print("statdash was not running — starting it")
-        subprocess.run(["systemctl", "enable", "--now", SERVICE_NAME])
+        result = _systemctl("enable", "--now", SERVICE_NAME)
         state = service_state()
 
     print("statdash %s  (%s)  [%s]" % (__version__, role, state))
@@ -504,14 +654,33 @@ def control(action="status"):
         print("user:      %s" % cfg.get("user", "(no auth)"))
     else:
         print("reporting to: %s  as '%s'" % (cfg.get("hub"), cfg.get("id")))
+
+    if result is None and action != "status":
+        return 1
+    if result is not None and result.returncode != 0:
+        if getattr(result, "stderr", ""):
+            print(result.stderr.strip())
+        return result.returncode
+    if action in ("start", "up", "restart", "status") and state != "active":
+        return 1
     return 0
 
 
 def install_hub():
-    port = ask("Dashboard port", str(DEFAULT_PORT))
-    while not port.isdigit() or not (1 <= int(port) <= 65535):
+    while True:
         port = ask("Dashboard port", str(DEFAULT_PORT))
+        try:
+            port_number = int(port, 10)
+        except ValueError:
+            continue
+        if 1 <= port_number <= 65535:
+            break
     user = ask("Dashboard username", "admin")
+    while not user or ":" in user:
+        # A colon would make the username impossible to match in
+        # HTTP Basic credentials, which are split on the first colon.
+        print("username must be non-empty and contain no ':'")
+        user = ask("Dashboard username", "admin")
     password = ""
     while not password:
         password = getpass.getpass("Dashboard password: ")
@@ -520,21 +689,28 @@ def install_hub():
                 print("passwords do not match, try again")
                 password = ""
 
-    save_config({"role": "hub", "port": int(port), "user": user,
+    save_config({"role": "hub", "port": port_number, "user": user,
                  "password": password, "labels": {}})
     install_service("hub")
-    print("\nopen  http://<this-server-ip>:%s  and log in as %s" % (port, user))
+    print("\nopen  http://<this-server-ip>:%s  and log in as %s"
+          % (port_number, user))
 
 
 def install_agent():
-    hub = ask("Hub URL (e.g. http://1.2.3.4:8899)", "")
-    while not hub.startswith(("http://", "https://")):
-        hub = ask("Hub URL (e.g. http://1.2.3.4:8899)", "http://")
+    while True:
+        hub = ask("Hub URL (e.g. http://1.2.3.4:8899)", "")
+        parsed = urllib.parse.urlparse(hub)
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            break
+        print("please enter a full hub URL, e.g. http://1.2.3.4:8899")
     node_id = ask("Node name (shown on the dashboard)", socket.gethostname())
 
     print("\nThe hub asks for a username and password to open the dashboard.")
     print("Enter the same credentials so this agent can send its reports.")
     user = ask("Hub username", "")
+    if not user:
+        print("warning: with no username, reports will fail if the hub "
+              "requires a login")
     password = getpass.getpass("Hub password: ") if user else ""
 
     cfg = {"role": "agent", "hub": hub, "id": node_id}
@@ -572,13 +748,16 @@ def install():
 def uninstall():
     if os.geteuid() != 0:
         sys.exit("run as root")
-    subprocess.run(["systemctl", "disable", "--now", SERVICE_NAME])
-    for path in ("/etc/systemd/system/%s.service" % SERVICE_NAME, CONFIG_PATH):
+    _systemctl("disable", "--now", SERVICE_NAME)
+    paths = ["/etc/systemd/system/%s.service" % SERVICE_NAME, CONFIG_PATH]
+    if _command_is_ours():
+        paths.append(COMMAND_PATH)
+    for path in paths:
         try:
             os.remove(path)
         except FileNotFoundError:
             pass
-    subprocess.run(["systemctl", "daemon-reload"])
+    _systemctl("daemon-reload")
     print("statdash removed")
 
 
@@ -596,20 +775,30 @@ def main():
         uninstall()
         return
 
-    if args.run:
-        cfg = load_config()
-        if cfg.get("role") == "hub":
-            run_hub()
-        else:
-            run_agent()
-        return
+    try:
+        if args.run:
+            cfg = load_config()
+            if cfg.get("role") == "hub":
+                run_hub()
+            elif cfg.get("role") == "agent":
+                run_agent()
+            else:
+                sys.exit("invalid role in config: %r (expected 'hub' or 'agent')"
+                         % (cfg.get("role"),))
+            return
 
-    # `statdash` with no arguments: install if this host has no config yet,
-    # otherwise report state and make sure the service is up.
-    if os.path.exists(CONFIG_PATH) or args.action:
-        sys.exit(control(args.action or "status"))
+        # `statdash` with no arguments: install if this host has no config yet,
+        # otherwise report state and make sure the service is up.
+        if os.path.exists(CONFIG_PATH) or args.action:
+            sys.exit(control(args.action or "status"))
 
-    install()
+        install()
+    except FileNotFoundError:
+        sys.exit("config not found: %s" % CONFIG_PATH)
+    except (OSError, ValueError) as exc:
+        sys.exit("could not read config %s: %s" % (CONFIG_PATH, exc))
+    except EOFError:
+        sys.exit("\nsetup cancelled")
 
 
 if __name__ == "__main__":
