@@ -79,6 +79,10 @@ class HubTest(unittest.TestCase):
         self.assertIn('id="theme"', page)
         self.assertIn("statdash-theme", page)
         self.assertNotIn("http://", page.split("<script>")[0])
+        self.assertIn("↑ net up", page)
+        self.assertIn("↓ net down", page)
+        self.assertIn("kb/s", page)
+        self.assertNotIn("kbps", page)
 
     def raw(self, method, path, body=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)

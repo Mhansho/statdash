@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 CONFIG_DIR = os.environ.get("STATDASH_DIR", "/etc/statdash")
 CONFIG_PATH = os.environ.get("STATDASH_CONFIG", os.path.join(CONFIG_DIR, "config.json"))
@@ -124,7 +124,7 @@ function render(d,now){
       var val=Math.max(0,Math.min(100,Number(rows[j][1])||0));
       h+='<div class="metric"><div class="mlabel"><b>'+rows[j][0]+'</b><small>'+(rows[j][2]||"&nbsp;")+'</small></div>'+ring(val)+'</div>';
     }
-    h+='</div><div class="net">net up : '+(v.up||0)+' kbps | net down : '+(v.down||0)+' kbps</div>';
+    h+='</div><div class="net">\u2191 net up : '+(v.up||0)+' kb/s | \u2193 net down : '+(v.down||0)+' kb/s</div>';
     h+='<div class="age"><small>'+age+' sec ago</small></div></div>';
   }
   document.getElementById("box").innerHTML=h;

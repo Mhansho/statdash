@@ -9,6 +9,11 @@ and pushes a small report once a minute.
 
 ## Changelog
 
+### 1.0.1
+
+- network rates now show an up/down arrow (`↑ net up`, `↓ net down`)
+  and use the `kb/s` unit format
+
 ### 1.0.0
 
 - CPU / RAM / disk are now ring gauges with the percentage inside the
@@ -176,7 +181,7 @@ sudo python3 statdash.py --uninstall     # remove service + config
 | GET | `/data` | Basic | JSON of the latest report per node |
 | POST | `/report?id=&cpu=&cpu_cores=&ram=&ram_used_gb=&ram_total_gb=&disk=&disk_used_gb=&disk_total_gb=&up=&down=` | Basic | agent → hub report |
 
-`up` and `down` are kilobytes per second. The capacity fields
+`up` and `down` are kilobits per second (kb/s). The capacity fields
 (`cpu_cores`, `*_used_gb`, `*_total_gb`) are optional; when present the
 dashboard shows them next to each percentage.
 
