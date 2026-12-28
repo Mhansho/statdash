@@ -9,6 +9,17 @@ and pushes a small report once a minute.
 
 ## Changelog
 
+### 1.1.0
+
+- new **Services** tab next to Servers: each agent reports whether the
+  systemd services it monitors are running, stopped or failed, shown
+  with a green/grey/red dot per service
+- agent setup now scans the server for systemd services, lists what it
+  found (running and failed first), and asks which ones to monitor —
+  by number, `all`, or `none`; extra service names can be added by hand
+- change the selection later with `statdash services` on the agent
+- older agents keep working; they simply show no services
+
 ### 1.0.1
 
 - network rates now show an up/down arrow (`↑ net up`, `↓ net down`)

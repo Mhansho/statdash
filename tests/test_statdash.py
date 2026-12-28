@@ -141,10 +141,91 @@ class HubTest(unittest.TestCase):
         self.assertEqual(status, 303)
         self.assertIn("Max-Age=0", headers["Set-Cookie"])
 
+    def test_report_services_are_validated(self):
+        status, _ = self.request(
+            "/report?id=web1&cpu=1&services="
+            "xray:running,nginx:stopped,mybot:failed,"
+            "evil:running%3Cscript%3E,badstate:hacked,:running",
+            data=b"")
+        self.assertEqual(status, 200)
+        status, body = self.request("/data")
+        data = json.loads(body)
+        self.assertEqual(data["web1"]["services"], [
+            {"name": "xray", "state": "running"},
+            {"name": "nginx", "state": "stopped"},
+            {"name": "mybot", "state": "failed"},
+        ])
+        status, page = self.request("/")
+        self.assertIn('id="tab-services"', page)
+        self.assertIn("renderServices", page)
+
     def test_oversized_report_body_is_rejected(self):
         status, _ = self.request(
             "/report?id=web1", data=b"x" * (statdash.MAX_REPORT_BODY + 1))
         self.assertEqual(status, 413)
+
+
+class ServiceTest(unittest.TestCase):
+    SAMPLE = [
+        {"name": "xray", "state": "running"},
+        {"name": "nginx", "state": "running"},
+        {"name": "mybot", "state": "failed"},
+        {"name": "docker", "state": "stopped"},
+    ]
+
+    def choose(self, answers):
+        replies = iter(answers)
+        printed = []
+        result = statdash.choose_services(
+            self.SAMPLE, input_fn=lambda prompt: next(replies),
+            print_fn=printed.append)
+        return result, printed
+
+    def test_choose_by_numbers(self):
+        result, printed = self.choose(["1, 3"])
+        self.assertEqual(result, ["xray", "mybot"])
+        self.assertTrue(any("xray" in line for line in printed))
+
+    def test_choose_all_and_none(self):
+        self.assertEqual(self.choose(["all"])[0], ["*"])
+        self.assertEqual(self.choose(["none"])[0], [])
+        self.assertEqual(self.choose([""])[0], [])
+
+    def test_choose_reprompts_on_bad_input(self):
+        result, _printed = self.choose(["99", "abc", "2"])
+        self.assertEqual(result, ["nginx"])
+
+    def test_discover_and_collect_parse_systemctl(self):
+        outputs = {
+            ("list-units",): (
+                "xray.service loaded active running Xray\n"
+                "mybot.service loaded failed failed Bot\n"
+                "getty@tty1.service loaded active running Getty\n"
+                "statdash.service loaded active running statdash\n"),
+            ("list-unit-files",): (
+                "xray.service enabled enabled\n"
+                "docker.service disabled disabled\n"
+                "masked1.service masked enabled\n"),
+            ("is-active",): "active\ninactive\nfailed\n",
+        }
+        original = statdash._systemctl_output
+        statdash._systemctl_output = (
+            lambda *args: outputs.get(args[:1], ""))
+        try:
+            self.assertEqual(statdash.discover_services(), [
+                {"name": "xray", "state": "running"},
+                {"name": "mybot", "state": "failed"},
+                {"name": "docker", "state": "stopped"},
+            ])
+            self.assertEqual(
+                statdash.collect_services(
+                    ["xray", "docker.service", "mybot"]),
+                [{"name": "xray", "state": "running"},
+                 {"name": "docker", "state": "stopped"},
+                 {"name": "mybot", "state": "failed"}])
+            self.assertEqual(statdash.collect_services([]), [])
+        finally:
+            statdash._systemctl_output = original
 
 
 class HelperTest(unittest.TestCase):

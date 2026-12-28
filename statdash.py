@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
 CONFIG_DIR = os.environ.get("STATDASH_DIR", "/etc/statdash")
 CONFIG_PATH = os.environ.get("STATDASH_CONFIG", os.path.join(CONFIG_DIR, "config.json"))
@@ -51,6 +51,8 @@ MAX_NODES = 256              # bound hub memory if reports invent node ids
 MAX_REPORT_BODY = 65536      # reports are query-string only; bodies are drained
 SESSION_COOKIE = "statdash_session"
 SESSION_DAYS = 30
+MAX_SERVICES = 200           # bound one report's service list
+SERVICE_STATES = ("running", "stopped", "failed", "unknown")
 
 
 # --------------------------------------------------------------- dashboard
@@ -86,9 +88,18 @@ small{color:var(--muted)}
 .ring b{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:15px}
 .net{font-size:15px;margin-top:10px;text-align:center}
 .age{text-align:center}
+.tabs{display:flex;justify-content:center;gap:8px;margin:4px auto 0}
+.tab{background:var(--card);color:var(--muted);border:1px solid var(--border);border-radius:20px;padding:7px 20px;font-size:15px;cursor:pointer}
+.tab.active{color:var(--text);border-color:var(--accent);font-weight:bold}
+.svc{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;justify-content:center}
+.svc span{font-size:15px;white-space:nowrap}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+.dot.running{background:#3fb950}.dot.failed{background:#f85149}
+.dot.stopped{background:#8b949e}.dot.unknown{background:#d29922}
 a{color:var(--muted)}
 </style></head><body>
 <div class="top"><h1>Server Status</h1><button id="theme" type="button"></button></div>
+<div class="tabs"><button class="tab active" id="tab-servers" type="button">Servers</button><button class="tab" id="tab-services" type="button">Services</button></div>
 <div id="box"><div class="card">loading...</div></div>
 <script>
 var LABELS=__LABELS__;
@@ -104,7 +115,27 @@ function ring(val){
   var cls=val>=85?"value danger":(val>=65?"value warn":"value");
   return '<div class="ring"><svg viewBox="0 0 64 64"><circle class="track" cx="32" cy="32" r="26"/><circle class="'+cls+'" cx="32" cy="32" r="26" stroke-dasharray="'+c+'" stroke-dashoffset="'+off+'"/></svg><b>'+val+'%</b></div>';
 }
+var view="servers";
+function renderServices(d,now){
+  var keys=Object.keys(d).sort(),h="",any=false;
+  for(var i=0;i<keys.length;i++){
+    var sid=keys[i],v=d[sid],list=v.services||[];
+    if(!list.length)continue;
+    any=true;
+    var age=Math.max(0,Math.floor(now-(v.ts||now)));
+    var ok=age<__OFFLINE_AFTER__;
+    h+='<div class="card"><div class="big">'+esc(LABELS[sid]||sid)+' '+(ok?'<span class="on">ONLINE</span>':'<span class="off">OFFLINE</span>')+'</div><div class="svc">';
+    for(var j=0;j<list.length;j++){
+      var st=list[j].state||"unknown";
+      h+='<span><i class="dot '+esc(st)+'"></i>'+esc(list[j].name)+' <small>'+esc(st)+'</small></span>';
+    }
+    h+='</div></div>';
+  }
+  if(!any)h='<div class="card">no services monitored yet</div>';
+  document.getElementById("box").innerHTML=h;
+}
 function render(d,now){
+  if(view==="services"){renderServices(d,now);return;}
   var keys=Object.keys(d).sort();
   if(!keys.length){document.getElementById("box").innerHTML='<div class="card">waiting...</div>';return;}
   var h="";
@@ -153,6 +184,14 @@ themeBtn.onclick=function(){
   themeLabel();
 };
 themeLabel();
+function setView(next){
+  view=next;
+  document.getElementById("tab-servers").className="tab"+(next==="servers"?" active":"");
+  document.getElementById("tab-services").className="tab"+(next==="services"?" active":"");
+  if(lastData)render(lastData,Date.now()/1000);
+}
+document.getElementById("tab-servers").onclick=function(){setView("servers");};
+document.getElementById("tab-services").onclick=function(){setView("services");};
 load();
 setInterval(load,15000);
 </script>
@@ -422,7 +461,18 @@ class HubHandler(BaseHTTPRequestHandler):
         def capacity(key):
             return round(max(0.0, min(10 ** 7, finite_float(key))), 2)
 
+        services = []
+        for item in query.get("services", [""])[0].split(","):
+            name, _, state = item.partition(":")
+            name = "".join(ch for ch in name.strip()[:64]
+                           if ch.isprintable() and ch not in ",:")
+            if name and state in SERVICE_STATES:
+                services.append({"name": name, "state": state})
+            if len(services) >= MAX_SERVICES:
+                break
+
         report = {
+            "services": services,
             "cpu": num("cpu"), "ram": num("ram"), "disk": num("disk"),
             "cpu_cores": rate("cpu_cores", maximum=100000),
             "ram_used_gb": capacity("ram_used_gb"),
@@ -614,6 +664,116 @@ def collect_node_stats(state):
     }
 
 
+def _systemctl_output(*args):
+    try:
+        result = subprocess.run(["systemctl"] + list(args),
+                                capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout
+
+
+def _service_state(active):
+    return {"active": "running", "failed": "failed",
+            "inactive": "stopped"}.get(active, "unknown")
+
+
+def discover_services():
+    """List systemd services on this machine as {name, state} dicts.
+
+    Running and failed services come first, then the rest alphabetically.
+    Template units (name@.service) and statdash itself are left out.
+    """
+    found = {}
+    for line in _systemctl_output(
+            "list-units", "--type=service", "--all",
+            "--no-legend", "--plain").splitlines():
+        parts = line.split()
+        if len(parts) < 4 or not parts[0].endswith(".service"):
+            continue
+        name = parts[0][:-len(".service")]
+        if "@" in name or name == SERVICE_NAME:
+            continue
+        found[name] = _service_state(parts[2])
+    for line in _systemctl_output(
+            "list-unit-files", "--type=service",
+            "--no-legend", "--plain").splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].endswith(".service"):
+            continue
+        name = parts[0][:-len(".service")]
+        if "@" in name or name == SERVICE_NAME or parts[1] == "masked":
+            continue
+        found.setdefault(name, "stopped")
+    order = {"running": 0, "failed": 1, "stopped": 2, "unknown": 3}
+    return [{"name": name, "state": state}
+            for name, state in sorted(
+                found.items(), key=lambda item: (order[item[1]], item[0]))]
+
+
+def collect_services(wanted):
+    """Return [{name, state}] for the services this agent monitors.
+
+    `wanted` is the config list: ["*"] means every service systemd knows
+    about, anything else is an explicit list of service names (with or
+    without the .service suffix), including names added by hand.
+    """
+    if not wanted:
+        return []
+    if wanted == ["*"]:
+        return discover_services()[:MAX_SERVICES]
+    names = []
+    for name in wanted:
+        name = str(name).strip()
+        if name.endswith(".service"):
+            name = name[:-len(".service")]
+        if name and name not in names:
+            names.append(name)
+    if not names:
+        return []
+    output = _systemctl_output(
+        "is-active", *["%s.service" % name for name in names])
+    states = output.split()
+    services = []
+    for index, name in enumerate(names[:MAX_SERVICES]):
+        active = states[index] if index < len(states) else ""
+        services.append({"name": name, "state": _service_state(active)})
+    return services
+
+
+def choose_services(services, input_fn=input, print_fn=print):
+    """Ask which discovered services to monitor; return the config list."""
+    if not services:
+        print_fn("\nno systemd services found on this server; "
+                 "skipping service monitoring")
+        return []
+    print_fn("\nServices found on this server:")
+    for index, service in enumerate(services, 1):
+        print_fn("%3d. [%-7s] %s" % (index, service["state"],
+                                     service["name"]))
+    while True:
+        answer = input_fn(
+            'Which services do you want to monitor? '
+            'Numbers separated by commas, "all", or "none": ').strip().lower()
+        if answer == "all":
+            return ["*"]
+        if answer in ("", "none"):
+            return []
+        try:
+            picked = [int(part) for part in answer.replace(" ", ",").split(",")
+                      if part]
+        except ValueError:
+            picked = []
+        if picked and all(1 <= number <= len(services) for number in picked):
+            chosen = []
+            for number in picked:
+                name = services[number - 1]["name"]
+                if name not in chosen:
+                    chosen.append(name)
+            return chosen
+        print_fn("please enter numbers from the list, \"all\", or \"none\"")
+
+
 def run_agent():
     cfg = load_config()
     if not cfg.get("hub"):
@@ -653,6 +813,11 @@ def run_agent():
                      "disk_used_gb": stats["disk_used_gb"],
                      "disk_total_gb": stats["disk_total_gb"],
                      "up": stats["up"], "down": stats["down"]}
+            services = collect_services(cfg.get("services") or [])
+            if services:
+                query["services"] = ",".join(
+                    "%s:%s" % (item["name"], item["state"])
+                    for item in services)
             if token:
                 query["token"] = token
             url = "%s/report?%s" % (hub, urllib.parse.urlencode(query))
@@ -814,8 +979,20 @@ def control(action="status"):
             print("could not run journalctl: %s" % exc)
             return 1
         return result.returncode
+    elif action == "services":
+        if role != "agent":
+            print("service monitoring is chosen on each agent, not the hub")
+            return 2
+        cfg["services"] = choose_services(discover_services())
+        save_config(cfg)
+        result = _systemctl("restart", SERVICE_NAME)
+        print("monitoring: %s" % (
+            "all services" if cfg["services"] == ["*"]
+            else ", ".join(cfg["services"]) or "none"))
+        return 0 if result is not None and result.returncode == 0 else 1
     elif action not in ("status",):
-        print("usage: statdash [start|stop|restart|status|logs|uninstall]")
+        print("usage: statdash "
+              "[start|stop|restart|status|logs|services|uninstall]")
         return 2
 
     state = service_state()
@@ -891,7 +1068,18 @@ def install_agent():
               "requires a login")
     password = getpass.getpass("Hub password: ") if user else ""
 
-    cfg = {"role": "agent", "hub": hub, "id": node_id}
+    services = choose_services(discover_services())
+    manual = ask("Extra service names to monitor, separated by commas "
+                 "(optional)", "")
+    for name in manual.split(","):
+        name = name.strip()
+        if name.endswith(".service"):
+            name = name[:-len(".service")]
+        if name and services != ["*"] and name not in services:
+            services.append(name)
+
+    cfg = {"role": "agent", "hub": hub, "id": node_id,
+           "services": services}
     if user:
         cfg["user"] = user
         cfg["password"] = password
