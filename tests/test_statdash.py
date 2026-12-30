@@ -183,6 +183,23 @@ class HubTest(unittest.TestCase):
         status, _body = self.request("/data")
         self.assertEqual(status, 429)
 
+    def test_agent_token_report_without_dashboard_password(self):
+        token = statdash.create_agent_token(statdash.CFG, "iran-server")
+        status, _ = self.request(
+            "/report?id=whatever&cpu=5&token=" + token +
+            "&services=backpack-3-8903:running&hidden=docker:stopped",
+            data=b"", auth=False)
+        self.assertEqual(status, 200)
+        status, body = self.request("/data")
+        data = json.loads(body)
+        self.assertIn("iran-server", data)
+        self.assertEqual(data["iran-server"]["hidden"],
+                         [{"name": "docker", "state": "stopped"}])
+        self.assertEqual(data["iran-server"]["ip"], "127.0.0.1")
+        status, _ = self.request("/report?cpu=5&token=wrong",
+                                 data=b"", auth=False)
+        self.assertEqual(status, 401)
+
     def test_oversized_report_body_is_rejected(self):
         status, _ = self.request(
             "/report?id=web1", data=b"x" * (statdash.MAX_REPORT_BODY + 1))
@@ -287,6 +304,35 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(len(grouped), 1)
         self.assertEqual(grouped[0]["name"], "mytunnels")
         self.assertEqual(grouped[0]["running"], 1)
+
+
+class TokenTest(unittest.TestCase):
+    def test_create_and_match_agent_token(self):
+        cfg = {"role": "hub"}
+        token = statdash.create_agent_token(cfg, "iran-server")
+        self.assertNotIn(token, json.dumps(cfg))
+        self.assertEqual(cfg["agents"]["iran-server"]["token_hint"],
+                         token[:4] + "..." + token[-4:])
+        self.assertEqual(statdash.agent_for_token(cfg, token), "iran-server")
+        self.assertIsNone(statdash.agent_for_token(cfg, "wrong"))
+        self.assertIsNone(statdash.agent_for_token(cfg, ""))
+
+    def test_add_token_shows_token_once(self):
+        printed = []
+        cfg = {"role": "hub"}
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as tmp:
+            original = statdash.CONFIG_PATH
+            statdash.CONFIG_PATH = os.path.join(tmp, "config.json")
+            try:
+                result = statdash.add_token(
+                    cfg, input_fn=lambda prompt: "de-server",
+                    print_fn=printed.append)
+            finally:
+                statdash.CONFIG_PATH = original
+        self.assertEqual(result, 0)
+        self.assertTrue(any("will not be shown again" in line
+                            for line in printed))
 
 
 class UpdateTest(unittest.TestCase):

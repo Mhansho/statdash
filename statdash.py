@@ -27,6 +27,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -41,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "1.1.2"
+__version__ = "2.0.0"
 
 UPDATE_URL = ("https://raw.githubusercontent.com/Mhansho/statdash/"
               "main/statdash.py")
@@ -264,6 +265,33 @@ def save_config(cfg):
         raise
 
 
+def _token_hash(token):
+    return hashlib.sha256(str(token).encode()).hexdigest()
+
+
+def create_agent_token(cfg, name):
+    """Create a per-agent token; only its hash is stored in the config."""
+    token = secrets.token_urlsafe(32)
+    agents = cfg.setdefault("agents", {})
+    agents[name] = {
+        "token_hash": _token_hash(token),
+        "token_hint": token[:4] + "..." + token[-4:],
+        "created": int(time.time()),
+    }
+    return token
+
+
+def agent_for_token(cfg, token):
+    if not token:
+        return None
+    digest = _token_hash(token)
+    for name, info in (cfg.get("agents") or {}).items():
+        if isinstance(info, dict) and hmac.compare_digest(
+                digest, str(info.get("token_hash", ""))):
+            return name
+    return None
+
+
 # --------------------------------------------------------------------- hub
 
 DATA = {}
@@ -472,22 +500,34 @@ class HubHandler(BaseHTTPRequestHandler):
         if not self._drain_body():
             self._send(413, b"413 Payload Too Large\n")
             return
-        if not self._authorized():
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        token = query.get("token", [""])[0]
+
+        # Per-agent tokens are created from the hub menu; reload the
+        # config so a token added while the hub runs works at once.
+        try:
+            fresh = load_config()
+            if isinstance(fresh.get("agents"), dict):
+                CFG["agents"] = fresh["agents"]
+        except Exception:
+            pass
+        agent_name = agent_for_token(CFG, token)
+        if agent_name:
+            node_id = agent_name
+        elif self._authorized():
+            # Legacy agents still report with the dashboard credentials,
+            # plus the optional shared token when one is configured.
+            want_token = CFG.get("token")
+            if want_token and not hmac.compare_digest(
+                    token, str(want_token)):
+                self._send(403, b"403 Forbidden\n")
+                return
+            node_id = "".join(
+                ch for ch in query.get("id", [""])[0].strip()[:32]
+                if ch.isprintable()) or "unknown"
+        else:
             self._need_auth()
             return
-
-        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-
-        # optional shared token: only enforced when the hub config sets one
-        want_token = CFG.get("token")
-        if want_token and not hmac.compare_digest(
-                query.get("token", [""])[0], str(want_token)):
-            self._send(403, b"403 Forbidden\n")
-            return
-
-        node_id = "".join(
-            ch for ch in query.get("id", [""])[0].strip()[:32]
-            if ch.isprintable()) or "unknown"
 
         def finite_float(key):
             try:
@@ -526,8 +566,22 @@ class HubHandler(BaseHTTPRequestHandler):
             if len(services) >= MAX_SERVICES:
                 break
 
+        hidden = []
+        for item in query.get("hidden", [""])[0].split(","):
+            parts = item.split(":")
+            if len(parts) < 2:
+                continue
+            name = "".join(ch for ch in parts[0].strip()[:64]
+                           if ch.isprintable() and ch not in ",:")
+            if name and parts[1] in SERVICE_STATES:
+                hidden.append({"name": name, "state": parts[1]})
+            if len(hidden) >= MAX_SERVICES:
+                break
+
         report = {
             "services": services,
+            "hidden": hidden,
+            "ip": self._client_ip(),
             "cpu": num("cpu"), "ram": num("ram"), "disk": num("disk"),
             "cpu_cores": rate("cpu_cores", maximum=100000),
             "ram_used_gb": capacity("ram_used_gb"),
@@ -546,6 +600,22 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._send(503, b"503 Too Many Nodes\n")
                 return
             DATA[node_id] = report
+        try:
+            state_path = os.path.join(
+                os.path.dirname(os.path.abspath(CONFIG_PATH)),
+                "agents-state.json")
+            snapshot = {}
+            if os.path.exists(state_path):
+                with open(state_path, "r", encoding="utf-8") as fh:
+                    snapshot = json.load(fh)
+            snapshot[node_id] = {
+                "ip": report["ip"], "last_seen": report["ts"],
+                "services": report["services"], "hidden": report["hidden"],
+            }
+            with open(state_path, "w", encoding="utf-8") as fh:
+                json.dump(snapshot, fh)
+        except Exception:
+            pass
 
         self._send(200, b"ok")
 
@@ -913,6 +983,37 @@ def collect_services(wanted, manual_groups=None):
     return group_services(services, _unit_details(names), manual_groups)
 
 
+def collect_report_services(wanted, manual_groups=None):
+    """Return (shown, hidden) individual services for one report.
+
+    Shown are the monitored services, one line each with its own name
+    (a tunnel's default name already carries its port).  Hidden are
+    the other services discovered on this machine, so the hub menu
+    can list what the dashboard does not show.
+    """
+    shown_groups = collect_services(wanted, manual_groups)
+    shown_names = []
+    for group in shown_groups:
+        shown_names.extend(group.get("members", [group["name"]]))
+    if wanted == ["*"]:
+        return shown_groups, []
+    # Re-read member states individually for the shown lines.
+    shown = []
+    if shown_names:
+        output = _systemctl_output(
+            "is-active", *["%s.service" % name for name in shown_names])
+        states = output.split()
+        for index, name in enumerate(shown_names[:MAX_SERVICES]):
+            active = states[index] if index < len(states) else ""
+            shown.append({"name": name, "state": _service_state(active)})
+    hidden = []
+    for group in discover_services():
+        for name in group.get("members", [group["name"]]):
+            if name not in shown_names:
+                hidden.append({"name": name, "state": group["state"]})
+    return shown, hidden[:MAX_SERVICES]
+
+
 def choose_services(services, input_fn=input, print_fn=print):
     """Ask which discovered services to monitor; return the config list."""
     if not services:
@@ -988,14 +1089,14 @@ def run_agent():
                      "disk_used_gb": stats["disk_used_gb"],
                      "disk_total_gb": stats["disk_total_gb"],
                      "up": stats["up"], "down": stats["down"]}
-            services = collect_services(cfg.get("services") or [],
-                                        cfg.get("service_groups"))
-            if services:
+            shown, hidden = collect_report_services(
+                cfg.get("services") or [], cfg.get("service_groups"))
+            if shown:
                 query["services"] = ",".join(
-                    "%s:%s:%d:%d" % (item["name"], item["state"],
-                                     item.get("running", 0),
-                                     item.get("count", 1))
-                    for item in services)
+                    "%s:%s" % (item["name"], item["state"]) for item in shown)
+            if hidden:
+                query["hidden"] = ",".join(
+                    "%s:%s" % (item["name"], item["state"]) for item in hidden)
             if token:
                 query["token"] = token
             url = "%s/report?%s" % (hub, urllib.parse.urlencode(query))
@@ -1224,6 +1325,102 @@ def update_self(url=UPDATE_URL, script_path=None, restart=None):
     return 0
 
 
+
+def _agents_state():
+    path = os.path.join(os.path.dirname(os.path.abspath(CONFIG_PATH)),
+                        "agents-state.json")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def add_token(cfg, input_fn=input, print_fn=print):
+    name = input_fn("Agent name: ").strip()
+    if not name:
+        print_fn("cancelled")
+        return 1
+    if name in (cfg.get("agents") or {}):
+        print_fn("an agent named %s already exists" % name)
+        return 1
+    token = create_agent_token(cfg, name)
+    save_config(cfg)
+    print_fn("\nToken for %s:\n\n  %s\n" % (name, token))
+    print_fn("Copy it now and paste it on the agent during setup; "
+             "it will not be shown again.")
+    return 0
+
+
+def agents_menu(cfg, input_fn=input, print_fn=print):
+    state = _agents_state()
+    registered = cfg.get("agents") or {}
+    names = sorted(set(registered) | set(state))
+    if not names:
+        print_fn("no agents yet; use add token to create one")
+        return 0
+    now = int(time.time())
+    print_fn("\nAgents:")
+    for index, name in enumerate(names, 1):
+        info = state.get(name) or {}
+        online = now - info.get("last_seen", 0) < OFFLINE_AFTER
+        hint = (registered.get(name) or {}).get("token_hint", "-")
+        print_fn("%3d. %-20s ip: %-16s %-8s token: %s" % (
+            index, name, info.get("ip", "-"),
+            "online" if online else "offline", hint))
+    answer = input_fn("Agent number for details, or Enter to go back: ").strip()
+    if not answer.isdigit() or not 1 <= int(answer) <= len(names):
+        return 0
+    name = names[int(answer) - 1]
+    info = state.get(name) or {}
+    print_fn("\n%s" % name)
+    print_fn("  services shown:")
+    for item in info.get("services") or []:
+        print_fn("    %-30s %s" % (item["name"], item["state"]))
+    print_fn("  services hidden:")
+    for item in info.get("hidden") or []:
+        print_fn("    %-30s %s" % (item["name"], item["state"]))
+    if name in registered:
+        revoke = input_fn(
+            "Type 'revoke' to delete this agent's token, "
+            "or Enter to keep it: ").strip().lower()
+        if revoke == "revoke":
+            del cfg["agents"][name]
+            save_config(cfg)
+            print_fn("token for %s revoked" % name)
+    return 0
+
+
+def main_menu(cfg, role, input_fn=input, print_fn=print):
+    options = ["start", "stop", "restart", "status", "logs"]
+    options += ["agents", "add token"] if role == "hub" else ["services"]
+    options += ["update", "uninstall"]
+    while True:
+        print_fn("\nstatdash %s  (%s)  [%s]" % (
+            __version__, role, service_state()))
+        for index, option in enumerate(options, 1):
+            print_fn("%3d. %s" % (index, option))
+        print_fn("  0. exit")
+        answer = input_fn("Choose: ").strip()
+        if answer in ("0", ""):
+            return 0
+        if not answer.isdigit() or not 1 <= int(answer) <= len(options):
+            continue
+        choice = options[int(answer) - 1]
+        if choice == "agents":
+            agents_menu(load_config(), input_fn, print_fn)
+        elif choice == "add token":
+            add_token(load_config(), input_fn, print_fn)
+        elif choice == "uninstall":
+            confirm = input_fn(
+                "Remove statdash from this machine? [y/N]: ").strip().lower()
+            if confirm == "y":
+                uninstall()
+                return 0
+        else:
+            control(choice)
+
 def control(action="status"):
     """Handle `statdash` run from the shell once a config exists."""
     if not os.path.exists(CONFIG_PATH):
@@ -1260,6 +1457,16 @@ def control(action="status"):
             "all services" if cfg["services"] == ["*"]
             else ", ".join(cfg["services"]) or "none"))
         return 0 if result is not None and result.returncode == 0 else 1
+    elif action == "agents":
+        if role != "hub":
+            print("agents are managed on the hub")
+            return 2
+        return agents_menu(cfg)
+    elif action in ("add-token", "add_token"):
+        if role != "hub":
+            print("tokens are created on the hub")
+            return 2
+        return add_token(cfg)
     elif action == "update":
         if os.geteuid() != 0:
             print("run the update as root:  sudo statdash update")
@@ -1267,8 +1474,11 @@ def control(action="status"):
         return update_self()
     elif action not in ("status",):
         print("usage: statdash "
-              "[start|stop|restart|status|logs|services|update|uninstall]")
+              "[start|stop|restart|status|logs|agents|add-token|services|update|uninstall]")
         return 2
+
+    if action == "status" and sys.stdin.isatty() and sys.stdout.isatty():
+        return main_menu(cfg, role)
 
     state = service_state()
 
@@ -1335,13 +1545,18 @@ def install_agent():
         print("please enter a full hub URL, e.g. http://1.2.3.4:8899")
     node_id = ask("Node name (shown on the dashboard)", socket.gethostname())
 
-    print("\nThe hub asks for a username and password to open the dashboard.")
-    print("Enter the same credentials so this agent can send its reports.")
-    user = ask("Hub username", "")
-    if not user:
-        print("warning: with no username, reports will fail if the hub "
-              "requires a login")
-    password = getpass.getpass("Hub password: ") if user else ""
+    print("\nPaste the agent token created on the hub "
+          "(statdash -> add token).")
+    print("Leave it empty only for a legacy hub that still uses the "
+          "dashboard username and password.")
+    token = getpass.getpass("Agent token: ").strip()
+    user = password = ""
+    if not token:
+        user = ask("Hub username", "")
+        if not user:
+            print("warning: with no token and no username, reports will "
+                  "fail if the hub requires a login")
+        password = getpass.getpass("Hub password: ") if user else ""
 
     services = choose_services(discover_services())
     manual = ask("Extra service names to monitor, separated by commas "
@@ -1355,6 +1570,8 @@ def install_agent():
 
     cfg = {"role": "agent", "hub": hub, "id": node_id,
            "services": services}
+    if token:
+        cfg["token"] = token
     if user:
         cfg["user"] = user
         cfg["password"] = password
@@ -1370,15 +1587,17 @@ def install():
 
     print("\nstatdash setup")
     print("----------------")
+    print(" 1. hub    (dashboard; agents report to this server)")
+    print(" 2. agent  (reports to a hub)")
     role = ""
     while role not in ("hub", "agent"):
-        role = ask("Is this server the HUB (dashboard) or an AGENT (reports to a hub)? [hub/agent]", "hub").lower()
-        if role in ("h", "hub", "dashboard"):
+        answer = ask("Choose 1 or 2", "1").lower()
+        if answer in ("1", "h", "hub", "dashboard"):
             role = "hub"
-        elif role in ("a", "agent", "node"):
+        elif answer in ("2", "a", "agent", "node"):
             role = "agent"
         else:
-            print("please answer 'hub' or 'agent'")
+            print("please answer 1 (hub) or 2 (agent)")
 
     if role == "hub":
         install_hub()

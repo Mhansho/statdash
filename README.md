@@ -9,6 +9,24 @@ and pushes a small report once a minute.
 
 ## Changelog
 
+### 2.0.0
+
+- running `statdash` (or `sudo statdash`) opens a numbered menu:
+  start/stop/restart/status/logs, plus **agents** and **add token**
+  on the hub, **services** on an agent, update and uninstall.
+  Direct commands like `statdash update` keep working
+- per-agent tokens: create one on the hub with **add token** (shown
+  once, stored only as a hash), paste it during agent setup, and the
+  agent reports with its own token — no dashboard password and no
+  port to choose on the agent. The hub **agents** menu lists each
+  agent's IP, online state and token hint (`ab3f...9x2k`), its shown
+  and hidden services, and can revoke a token
+- agents report their hidden (discovered but unmonitored) services
+  too, one line per service with its own name
+- legacy agents reporting with the dashboard username/password keep
+  working for now
+- setup starts with a numbered hub/agent choice
+
 ### 1.1.2
 
 - login rate limit: after 5 failed dashboard logins from one IP
