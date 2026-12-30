@@ -335,6 +335,47 @@ class TokenTest(unittest.TestCase):
                             for line in printed))
 
 
+class DomainTest(unittest.TestCase):
+    def test_port_in_use_parses_ss(self):
+        original = statdash.subprocess.run
+
+        class Result:
+            returncode = 0
+            stdout = ('State Recv-Q Send-Q Local Address:Port\n'
+                      'LISTEN 0 4096 *:443 *:* '
+                      'users:(("xray",pid=123,fd=3))\n')
+        statdash.subprocess.run = lambda *a, **k: Result()
+        try:
+            self.assertEqual(statdash._port_in_use(443), "xray")
+        finally:
+            statdash.subprocess.run = original
+
+    def test_setup_domain_https_writes_caddyfile(self):
+        import tempfile, os
+        original_run = statdash.subprocess.run
+        original_which = statdash.shutil.which
+        original_caddyfile = statdash.CADDYFILE
+
+        class Result:
+            returncode = 0
+        statdash.subprocess.run = lambda *a, **k: Result()
+        statdash.shutil.which = lambda name: "/usr/bin/" + name
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                statdash.CADDYFILE = os.path.join(tmp, "Caddyfile")
+                ok = statdash.setup_domain_https(
+                    "dash.example.com", 8899, 443)
+                with open(statdash.CADDYFILE) as fh:
+                    content = fh.read()
+        finally:
+            statdash.subprocess.run = original_run
+            statdash.shutil.which = original_which
+            statdash.CADDYFILE = original_caddyfile
+        self.assertTrue(ok)
+        self.assertIn("dash.example.com", content)
+        self.assertIn("reverse_proxy 127.0.0.1:8899", content)
+
+
 class UpdateTest(unittest.TestCase):
     def fake_download(self, source):
         class Response:

@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 UPDATE_URL = ("https://raw.githubusercontent.com/Mhansho/statdash/"
               "main/statdash.py")
@@ -61,6 +61,7 @@ LOGIN_MAX_FAILURES = 5       # failed logins per IP before a lockout
 LOGIN_LOCKOUT = 300          # seconds an IP stays locked out
 MAX_SERVICES = 200           # bound one report's service list
 SERVICE_STATES = ("running", "stopped", "failed", "unknown")
+CADDYFILE = "/etc/caddy/Caddyfile"
 
 
 # --------------------------------------------------------------- dashboard
@@ -682,7 +683,8 @@ def run_hub():
         sys.exit("invalid hub port in config: %r" % (port,))
     print("statdash hub %s listening on port %d" % (__version__, port),
           flush=True)
-    ThreadingHTTPServer(("0.0.0.0", port), HubHandler).serve_forever()
+    ThreadingHTTPServer((str(CFG.get("bind", "0.0.0.0")), port),
+                        HubHandler).serve_forever()
 
 
 # ------------------------------------------------------------------- agent
@@ -1506,7 +1508,121 @@ def control(action="status"):
     return 0
 
 
+
+DIM = "\033[2m"
+RESET = "\033[0m"
+
+
+def _port_in_use(port):
+    """Name of the process listening on a TCP port, or None if free."""
+    try:
+        result = subprocess.run(
+            ["ss", "-tlnp", "sport = :%d" % port],
+            capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    if result is not None and result.returncode == 0:
+        for line in result.stdout.splitlines()[1:]:
+            match = re.search(r'users:\(\("([^"]+)"', line)
+            return match.group(1) if match else "another program"
+        return None
+    # Fallback: try to bind it ourselves.
+    probe = socket.socket()
+    try:
+        probe.bind(("0.0.0.0", port))
+        return None
+    except OSError:
+        return "another program"
+    finally:
+        probe.close()
+
+
+def setup_domain_https(domain, hub_port, https_port=443):
+    """Install Caddy and serve the dashboard at https://domain.
+
+    Caddy obtains and renews the Let's Encrypt certificate by itself,
+    so renewal needs no extra script.  Returns True on success.
+    """
+    if not shutil.which("caddy"):
+        print("installing caddy...")
+        installed = False
+        for command in (["apt-get", "update"],):
+            subprocess.run(command)
+        for command in (["apt-get", "install", "-y", "caddy"],
+                        ["dnf", "install", "-y", "caddy"],
+                        ["yum", "install", "-y", "caddy"]):
+            if shutil.which(command[0]):
+                result = subprocess.run(command)
+                if result.returncode == 0 and shutil.which("caddy"):
+                    installed = True
+                    break
+        if not installed:
+            print("could not install caddy automatically; "
+                  "install it and run setup again")
+            return False
+    site = domain if https_port == 443 else "%s:%d" % (domain, https_port)
+    caddyfile = CADDYFILE
+    block = "\n%s {\n    reverse_proxy 127.0.0.1:%d\n}\n" % (site, hub_port)
+    try:
+        existing = ""
+        if os.path.exists(caddyfile):
+            with open(caddyfile, "r", encoding="utf-8") as fh:
+                existing = fh.read()
+        if site not in existing:
+            os.makedirs(os.path.dirname(caddyfile), exist_ok=True)
+            with open(caddyfile, "a", encoding="utf-8") as fh:
+                fh.write(block)
+    except OSError as exc:
+        print("could not write %s: %s" % (caddyfile, exc))
+        return False
+    result = subprocess.run(["systemctl", "enable", "--now", "caddy"])
+    if result.returncode != 0:
+        result = subprocess.run(["systemctl", "restart", "caddy"])
+    if result.returncode != 0:
+        print("caddy did not start; check: journalctl -u caddy")
+        return False
+    print("https ready: https://%s" % site)
+    print("the certificate is obtained and renewed automatically")
+    return True
+
+
 def install_hub():
+    print("\nHow do you want to reach the dashboard?")
+    print(" 1. Port only")
+    print(" 2. If you have a domain > %smore secure%s" % (DIM, RESET))
+    mode = ""
+    while mode not in ("port", "domain"):
+        answer = ask("Choose 1 or 2", "1").lower()
+        if answer in ("1", "port"):
+            mode = "port"
+        elif answer in ("2", "domain"):
+            mode = "domain"
+        else:
+            print("please answer 1 (port) or 2 (domain)")
+
+    domain = ""
+    https_port = 443
+    if mode == "domain":
+        while True:
+            domain = ask("Domain (e.g. dash.example.com)", "").lower()
+            if re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", domain):
+                break
+            print("please enter a domain like dash.example.com")
+        print("make sure the DNS record for %s points to this server"
+              % domain)
+        busy = _port_in_use(443)
+        if busy:
+            print("\nport 443 is already used by %s" % busy)
+            print(" 1. Use https port 8443 > %shttps://%s:8443%s"
+                  % (DIM, domain, RESET))
+            print(" 2. Port only, no domain")
+            answer = ask("Choose 1 or 2", "1")
+            if answer == "2":
+                mode = "port"
+                domain = ""
+            else:
+                https_port = 8443
+
     while True:
         port = ask("Dashboard port", str(DEFAULT_PORT))
         try:
@@ -1529,11 +1645,28 @@ def install_hub():
                 print("passwords do not match, try again")
                 password = ""
 
-    save_config({"role": "hub", "port": port_number, "user": user,
-                 "password": password, "labels": {}})
+    cfg = {"role": "hub", "port": port_number, "user": user,
+           "password": password, "labels": {}}
+    if domain:
+        # Behind the reverse proxy the hub only listens locally, so
+        # the raw dashboard port is not reachable from outside.
+        cfg["bind"] = "127.0.0.1"
+        cfg["domain"] = domain
+        cfg["https_port"] = https_port
+    save_config(cfg)
     install_service("hub")
-    print("\nopen  http://<this-server-ip>:%s  and log in as %s"
-          % (port_number, user))
+    if domain:
+        if setup_domain_https(domain, port_number, https_port):
+            site = domain if https_port == 443 else "%s:%d" % (
+                domain, https_port)
+            print("\nopen  https://%s  and log in as %s" % (site, user))
+            print("agents report to https://%s" % site)
+        else:
+            print("\ndomain setup did not finish; the dashboard is "
+                  "running locally on port %s" % port_number)
+    else:
+        print("\nopen  http://<this-server-ip>:%s  and log in as %s"
+              % (port_number, user))
 
 
 def install_agent():

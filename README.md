@@ -9,6 +9,17 @@ and pushes a small report once a minute.
 
 ## Changelog
 
+### 2.1.0
+
+- hub setup asks how the dashboard should be reached: **Port only**,
+  or **If you have a domain > more secure**. With a domain, setup
+  installs Caddy, obtains and auto-renews a Let's Encrypt
+  certificate, and serves the dashboard at `https://your-domain`
+  with no port in the address; the hub then listens only on
+  localhost, so the raw dashboard port is closed from outside.
+  If port 443 is already used by another program, setup says which
+  one and offers https on 8443 or falling back to port only
+
 ### 2.0.0
 
 - running `statdash` (or `sudo statdash`) opens a numbered menu:
