@@ -26,6 +26,8 @@ import hmac
 import json
 import math
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -39,7 +41,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
+
+UPDATE_URL = ("https://raw.githubusercontent.com/Mhansho/statdash/"
+              "main/statdash.py")
 
 CONFIG_DIR = os.environ.get("STATDASH_DIR", "/etc/statdash")
 CONFIG_PATH = os.environ.get("STATDASH_CONFIG", os.path.join(CONFIG_DIR, "config.json"))
@@ -127,7 +132,8 @@ function renderServices(d,now){
     h+='<div class="card"><div class="big">'+esc(LABELS[sid]||sid)+' '+(ok?'<span class="on">ONLINE</span>':'<span class="off">OFFLINE</span>')+'</div><div class="svc">';
     for(var j=0;j<list.length;j++){
       var st=list[j].state||"unknown";
-      h+='<span><i class="dot '+esc(st)+'"></i>'+esc(list[j].name)+' <small>'+esc(st)+'</small></span>';
+      var extra=list[j].count>1?' ('+(list[j].running||0)+'/'+list[j].count+')':'';
+      h+='<span><i class="dot '+esc(st)+'"></i>'+esc(list[j].name)+extra+' <small>'+esc(st)+'</small></span>';
     }
     h+='</div></div>';
   }
@@ -463,11 +469,22 @@ class HubHandler(BaseHTTPRequestHandler):
 
         services = []
         for item in query.get("services", [""])[0].split(","):
-            name, _, state = item.partition(":")
-            name = "".join(ch for ch in name.strip()[:64]
+            parts = item.split(":")
+            if len(parts) < 2:
+                continue
+            name = "".join(ch for ch in parts[0].strip()[:64]
                            if ch.isprintable() and ch not in ",:")
-            if name and state in SERVICE_STATES:
-                services.append({"name": name, "state": state})
+            state = parts[1]
+            if not name or state not in SERVICE_STATES:
+                continue
+            entry = {"name": name, "state": state}
+            if len(parts) >= 4:
+                try:
+                    entry["running"] = max(0, min(MAX_SERVICES, int(parts[2])))
+                    entry["count"] = max(0, min(MAX_SERVICES, int(parts[3])))
+                except ValueError:
+                    pass
+            services.append(entry)
             if len(services) >= MAX_SERVICES:
                 break
 
@@ -678,11 +695,118 @@ def _service_state(active):
             "inactive": "stopped"}.get(active, "unknown")
 
 
-def discover_services():
-    """List systemd services on this machine as {name, state} dicts.
+def _unit_details(names):
+    """Read each unit's description and ExecStart via systemctl show.
 
-    Running and failed services come first, then the rest alphabetically.
-    Template units (name@.service) and statdash itself are left out.
+    This is how related services are recognised even when their names
+    give nothing away: tunnel instances usually run the same binary
+    with config files from the same folder.
+    """
+    details = {}
+    if not names:
+        return details
+    output = _systemctl_output(
+        "show", "-p", "Id", "-p", "Description", "-p", "ExecStart",
+        "-p", "WorkingDirectory",
+        *["%s.service" % name for name in names])
+    current = {}
+    for line in output.splitlines() + [""]:
+        if not line.strip():
+            unit = current.get("Id", "")
+            if unit.endswith(".service"):
+                details[unit[:-len(".service")]] = current
+            current = {}
+            continue
+        key, _, value = line.partition("=")
+        current[key] = value
+    return details
+
+
+def _group_label(name, detail):
+    """Family label for a service, or None if it stands alone."""
+    if "@" in name:
+        return name.split("@", 1)[0]
+    exec_start = (detail or {}).get("ExecStart", "")
+    match = re.search(r"path=([^ ;]+)", exec_start)
+    binary = os.path.basename(match.group(1)) if match else ""
+    binary = re.sub(r"\.(py|sh)$", "", binary)
+    haystack = (name + " " + (detail or {}).get("Description", "")).lower()
+    if binary and binary.lower() in haystack and binary not in (
+            "python", "python3", "bash", "sh", "node"):
+        return binary
+    prefix = re.split(r"[-_]", name, 1)[0]
+    return prefix if prefix != name else None
+
+
+def _aggregate(members):
+    states = [member["state"] for member in members]
+    running = states.count("running")
+    if "failed" in states:
+        state = "failed"
+    elif running == len(states):
+        state = "running"
+    elif running:
+        state = "unknown"
+    elif all(item == "stopped" for item in states):
+        state = "stopped"
+    else:
+        state = "unknown"
+    return state, running
+
+
+def group_services(services, details=None, manual_groups=None):
+    """Collapse related services into one entry per family.
+
+    Grouping uses, in order: manual groups from the config, the
+    template prefix (backhaul@iran -> backhaul), the binary named in
+    the unit's ExecStart when it also appears in the unit name or
+    description (tunnel instances running one binary), and a shared
+    name prefix.  A label only becomes a group when at least two
+    services share it; member names never leave the agent.
+    """
+    details = details or {}
+    manual = {}
+    for label, members in (manual_groups or {}).items():
+        for member in members or []:
+            manual[str(member)] = str(label)
+    labels = {}
+    counts = {}
+    for service in services:
+        label = manual.get(service["name"]) or _group_label(
+            service["name"], details.get(service["name"]))
+        labels[service["name"]] = label
+        if label:
+            counts[label] = counts.get(label, 0) + 1
+    grouped = {}
+    order = []
+    for service in services:
+        label = labels[service["name"]]
+        if not label or counts.get(label, 0) < 2:
+            label = service["name"]
+        if label not in grouped:
+            grouped[label] = []
+            order.append(label)
+        grouped[label].append(service)
+    result = []
+    for label in order:
+        members = grouped[label]
+        state, running = _aggregate(members)
+        result.append({
+            "name": label, "state": state, "count": len(members),
+            "running": running,
+            "members": [member["name"] for member in members],
+        })
+    rank = {"running": 0, "failed": 1, "unknown": 2, "stopped": 3}
+    result.sort(key=lambda item: (rank[item["state"]], item["name"]))
+    return result
+
+
+def discover_services():
+    """List systemd services on this machine, grouped by family.
+
+    Running and failed groups come first, then the rest alphabetically.
+    Template units themselves (name@.service) and statdash are left
+    out; template instances (name@iran.service) are grouped.
     """
     found = {}
     for line in _systemctl_output(
@@ -692,7 +816,7 @@ def discover_services():
         if len(parts) < 4 or not parts[0].endswith(".service"):
             continue
         name = parts[0][:-len(".service")]
-        if "@" in name or name == SERVICE_NAME:
+        if name.endswith("@") or name == SERVICE_NAME:
             continue
         found[name] = _service_state(parts[2])
     for line in _systemctl_output(
@@ -702,21 +826,22 @@ def discover_services():
         if len(parts) < 2 or not parts[0].endswith(".service"):
             continue
         name = parts[0][:-len(".service")]
-        if "@" in name or name == SERVICE_NAME or parts[1] == "masked":
+        if name.endswith("@") or name == SERVICE_NAME or parts[1] == "masked":
             continue
         found.setdefault(name, "stopped")
-    order = {"running": 0, "failed": 1, "stopped": 2, "unknown": 3}
-    return [{"name": name, "state": state}
-            for name, state in sorted(
-                found.items(), key=lambda item: (order[item[1]], item[0]))]
+    services = [{"name": name, "state": state}
+                for name, state in found.items()]
+    return group_services(services, _unit_details(list(found)))
 
 
-def collect_services(wanted):
-    """Return [{name, state}] for the services this agent monitors.
+def collect_services(wanted, manual_groups=None):
+    """Return grouped [{name, state, count, running}] to report.
 
-    `wanted` is the config list: ["*"] means every service systemd knows
-    about, anything else is an explicit list of service names (with or
-    without the .service suffix), including names added by hand.
+    `wanted` is the config list: ["*"] means every service systemd
+    knows about, anything else is an explicit list of service names
+    (with or without the .service suffix), including names added by
+    hand.  Related services collapse into one group entry, so member
+    names (for example individual tunnels) are never reported.
     """
     if not wanted:
         return []
@@ -738,7 +863,7 @@ def collect_services(wanted):
     for index, name in enumerate(names[:MAX_SERVICES]):
         active = states[index] if index < len(states) else ""
         services.append({"name": name, "state": _service_state(active)})
-    return services
+    return group_services(services, _unit_details(names), manual_groups)
 
 
 def choose_services(services, input_fn=input, print_fn=print):
@@ -749,8 +874,10 @@ def choose_services(services, input_fn=input, print_fn=print):
         return []
     print_fn("\nServices found on this server:")
     for index, service in enumerate(services, 1):
-        print_fn("%3d. [%-7s] %s" % (index, service["state"],
-                                     service["name"]))
+        label = service["name"]
+        if service.get("count", 1) > 1:
+            label += " (%d services)" % service["count"]
+        print_fn("%3d. [%-7s] %s" % (index, service["state"], label))
     while True:
         answer = input_fn(
             'Which services do you want to monitor? '
@@ -767,9 +894,10 @@ def choose_services(services, input_fn=input, print_fn=print):
         if picked and all(1 <= number <= len(services) for number in picked):
             chosen = []
             for number in picked:
-                name = services[number - 1]["name"]
-                if name not in chosen:
-                    chosen.append(name)
+                for name in services[number - 1].get(
+                        "members", [services[number - 1]["name"]]):
+                    if name not in chosen:
+                        chosen.append(name)
             return chosen
         print_fn("please enter numbers from the list, \"all\", or \"none\"")
 
@@ -813,10 +941,13 @@ def run_agent():
                      "disk_used_gb": stats["disk_used_gb"],
                      "disk_total_gb": stats["disk_total_gb"],
                      "up": stats["up"], "down": stats["down"]}
-            services = collect_services(cfg.get("services") or [])
+            services = collect_services(cfg.get("services") or [],
+                                        cfg.get("service_groups"))
             if services:
                 query["services"] = ",".join(
-                    "%s:%s" % (item["name"], item["state"])
+                    "%s:%s:%d:%d" % (item["name"], item["state"],
+                                     item.get("running", 0),
+                                     item.get("count", 1))
                     for item in services)
             if token:
                 query["token"] = token
@@ -954,6 +1085,98 @@ def service_state():
     return result.stdout.strip() or "unknown"
 
 
+def _version_tuple(text):
+    """(1, 2, 3) for '1.2.3', or None when it is not a plain version."""
+    parts = str(text).strip().split(".")
+    if not parts or not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def _downloaded_version(source):
+    """Version declared by a downloaded statdash.py, or None.
+
+    The download is only trusted after it parses as Python and still
+    looks like this program, so a captive portal or an error page can
+    never replace the installed script.
+    """
+    try:
+        compile(source, "statdash.py", "exec")
+    except (SyntaxError, ValueError):
+        return None
+    if "statdash" not in source or "def run_hub" not in source:
+        return None
+    match = re.search(r'^__version__\s*=\s*"([^"]+)"', source, re.M)
+    return match.group(1) if match else None
+
+
+def update_self(url=UPDATE_URL, script_path=None, restart=None):
+    """Replace this script with the newest one from GitHub, then restart.
+
+    Returns a process exit code. The old file is kept next to the new
+    one as ``statdash.py.bak`` and is put back if the service does not
+    restart cleanly on the new version.
+    """
+    script = os.path.realpath(script_path or __file__)
+    print("statdash %s — checking for a newer version..." % __version__)
+    try:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "statdash/%s" % __version__})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            source = response.read().decode("utf-8")
+    except Exception as exc:  # network, TLS, HTTP status, bad encoding
+        print("update failed, nothing changed: %s" % exc)
+        return 1
+
+    new_version = _downloaded_version(source)
+    new_tuple = _version_tuple(new_version) if new_version else None
+    if new_tuple is None:
+        print("update failed, nothing changed: "
+              "the download is not a valid statdash.py")
+        return 1
+    if new_tuple <= (_version_tuple(__version__) or ()):
+        print("already up to date (%s)" % __version__)
+        return 0
+
+    backup = script + ".bak"
+    directory = os.path.dirname(script) or "."
+    try:
+        mode = os.stat(script).st_mode & 0o777
+        shutil.copyfile(script, backup)
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".statdash-",
+                                   suffix=".py")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(source)
+            os.chmod(tmp, mode | 0o111)
+            os.replace(tmp, script)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError as exc:
+        print("update failed, nothing changed: %s" % exc)
+        return 1
+
+    restart = restart or (lambda: _systemctl("restart", SERVICE_NAME))
+    result = restart()
+    if result is None or result.returncode != 0:
+        print("the new version did not restart cleanly — "
+              "putting %s back" % __version__)
+        try:
+            shutil.copyfile(backup, script)
+            restart()
+        except OSError as exc:
+            print("rollback failed too: %s (backup kept at %s)"
+                  % (exc, backup))
+        return 1
+    print("updated %s -> %s and restarted (old version kept at %s)"
+          % (__version__, new_version, backup))
+    return 0
+
+
 def control(action="status"):
     """Handle `statdash` run from the shell once a config exists."""
     if not os.path.exists(CONFIG_PATH):
@@ -990,9 +1213,14 @@ def control(action="status"):
             "all services" if cfg["services"] == ["*"]
             else ", ".join(cfg["services"]) or "none"))
         return 0 if result is not None and result.returncode == 0 else 1
+    elif action == "update":
+        if os.geteuid() != 0:
+            print("run the update as root:  sudo statdash update")
+            return 1
+        return update_self()
     elif action not in ("status",):
         print("usage: statdash "
-              "[start|stop|restart|status|logs|services|uninstall]")
+              "[start|stop|restart|status|logs|services|update|uninstall]")
         return 2
 
     state = service_state()
@@ -1134,7 +1362,8 @@ def main():
     parser.add_argument("--run", action="store_true", help="run with the saved config")
     parser.add_argument("--uninstall", action="store_true", help="remove the service and config")
     parser.add_argument("action", nargs="?", default=None,
-                        help="start | stop | restart | status | logs | uninstall")
+                        help="start | stop | restart | status | logs | "
+                             "services | update | uninstall")
     args = parser.parse_args()
 
     if args.uninstall or args.action == "uninstall":

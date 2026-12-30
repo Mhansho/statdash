@@ -212,20 +212,125 @@ class ServiceTest(unittest.TestCase):
         statdash._systemctl_output = (
             lambda *args: outputs.get(args[:1], ""))
         try:
-            self.assertEqual(statdash.discover_services(), [
-                {"name": "xray", "state": "running"},
-                {"name": "mybot", "state": "failed"},
-                {"name": "docker", "state": "stopped"},
-            ])
+            discovered = statdash.discover_services()
             self.assertEqual(
-                statdash.collect_services(
-                    ["xray", "docker.service", "mybot"]),
-                [{"name": "xray", "state": "running"},
-                 {"name": "docker", "state": "stopped"},
-                 {"name": "mybot", "state": "failed"}])
+                [(item["name"], item["state"]) for item in discovered],
+                [("getty@tty1", "running"), ("xray", "running"),
+                 ("mybot", "failed"), ("docker", "stopped")])
+            collected = statdash.collect_services(
+                ["xray", "docker.service", "mybot"])
+            self.assertEqual(
+                [(item["name"], item["state"]) for item in collected],
+                [("xray", "running"), ("mybot", "failed"),
+                 ("docker", "stopped")])
             self.assertEqual(statdash.collect_services([]), [])
         finally:
             statdash._systemctl_output = original
+
+
+    def test_tunnel_instances_group_by_binary_and_template(self):
+        services = [
+            {"name": "tunnel-iran", "state": "running"},
+            {"name": "tunnel-de", "state": "running"},
+            {"name": "tunnel-nl", "state": "failed"},
+            {"name": "backhaul@fr", "state": "running"},
+            {"name": "backhaul@uk", "state": "running"},
+            {"name": "nginx", "state": "running"},
+        ]
+        details = {
+            name: {"Description": "Backpack tunnel",
+                   "ExecStart": "{ path=/opt/backpack/backpack ; "
+                                "argv[]=/opt/backpack/backpack -c "
+                                "/etc/backpack/%s.toml ; }" % name}
+            for name in ("tunnel-iran", "tunnel-de", "tunnel-nl")
+        }
+        grouped = statdash.group_services(services, details)
+        by_name = {item["name"]: item for item in grouped}
+        self.assertEqual(by_name["backpack"]["count"], 3)
+        self.assertEqual(by_name["backpack"]["running"], 2)
+        self.assertEqual(by_name["backpack"]["state"], "failed")
+        self.assertEqual(by_name["backhaul"]["count"], 2)
+        self.assertEqual(by_name["backhaul"]["state"], "running")
+        self.assertEqual(by_name["nginx"]["count"], 1)
+        # Member names stay on the agent; only the group is reported.
+        self.assertNotIn("tunnel-iran", by_name)
+
+    def test_manual_groups_win(self):
+        services = [{"name": "alpha", "state": "running"},
+                    {"name": "beta", "state": "stopped"}]
+        grouped = statdash.group_services(
+            services, {}, {"mytunnels": ["alpha", "beta"]})
+        self.assertEqual(len(grouped), 1)
+        self.assertEqual(grouped[0]["name"], "mytunnels")
+        self.assertEqual(grouped[0]["running"], 1)
+
+
+class UpdateTest(unittest.TestCase):
+    def fake_download(self, source):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return source.encode()
+
+        return lambda request, timeout=None: Response()
+
+    def run_update(self, source, restart_code=0):
+        import os
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        script = os.path.join(tmp.name, "statdash.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write("# old version\n")
+        restarts = []
+
+        class Result:
+            returncode = restart_code
+
+        original = statdash.urllib.request.urlopen
+        statdash.urllib.request.urlopen = self.fake_download(source)
+        try:
+            code = statdash.update_self(
+                url="https://example.invalid/statdash.py",
+                script_path=script,
+                restart=lambda: restarts.append(1) or Result())
+        finally:
+            statdash.urllib.request.urlopen = original
+        with open(script, encoding="utf-8") as fh:
+            content = fh.read()
+        return code, content, restarts, os.path.exists(script + ".bak")
+
+    def test_update_replaces_and_restarts(self):
+        source = ('__version__ = "99.0.0"\n'
+                  "# statdash\ndef run_hub():\n    pass\n")
+        code, content, restarts, backup = self.run_update(source)
+        self.assertEqual(code, 0)
+        self.assertIn("99.0.0", content)
+        self.assertEqual(restarts, [1])
+        self.assertTrue(backup)
+
+    def test_update_rejects_garbage_and_old_versions(self):
+        for source in ("<html>login page</html>",
+                       '__version__ = "0.0.1"\n'
+                       "# statdash\ndef run_hub():\n    pass\n"):
+            code, content, restarts, _backup = self.run_update(source)
+            self.assertEqual(content, "# old version\n")
+            self.assertEqual(restarts, [])
+
+    def test_update_rolls_back_when_restart_fails(self):
+        source = ('__version__ = "99.0.0"\n'
+                  "# statdash\ndef run_hub():\n    pass\n")
+        code, content, restarts, backup = self.run_update(
+            source, restart_code=1)
+        self.assertEqual(code, 1)
+        self.assertEqual(content, "# old version\n")
+        self.assertEqual(len(restarts), 2)
+        self.assertTrue(backup)
 
 
 class HelperTest(unittest.TestCase):

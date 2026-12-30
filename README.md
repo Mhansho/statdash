@@ -9,6 +9,20 @@ and pushes a small report once a minute.
 
 ## Changelog
 
+### 1.1.1
+
+- `sudo statdash update` downloads the newest `statdash.py` from GitHub,
+  checks it really is a newer statdash before touching anything, keeps
+  the old file as `statdash.py.bak`, replaces the installed script in
+  place and restarts the service — and puts the old version back if the
+  restart fails. No more re-downloading by hand or guessing which copy
+  of the file systemd is running
+- related services are grouped in the Services tab: tunnel instances
+  (template units like `backhaul@iran`, or several units running the
+  same binary from their ExecStart) show as one entry such as
+  `backpack (2/3)`, and individual member names are never reported.
+  Manual groups can be set with `"service_groups"` in the agent config
+
 ### 1.1.0
 
 - new **Services** tab next to Servers: each agent reports whether the
@@ -136,6 +150,8 @@ you never have to type the script path again:
 statdash            # make sure it is running, show status and URL
 statdash restart    # restart the service
 statdash logs       # last 50 log lines
+statdash services   # (agent) choose which services to monitor
+sudo statdash update  # download the newest version and restart
 statdash stop       # stop and disable
 statdash uninstall  # remove the service and config
 ```
