@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 
 UPDATE_URL = ("https://raw.githubusercontent.com/Mhansho/statdash/"
               "main/statdash.py")
@@ -56,6 +56,8 @@ MAX_NODES = 256              # bound hub memory if reports invent node ids
 MAX_REPORT_BODY = 65536      # reports are query-string only; bodies are drained
 SESSION_COOKIE = "statdash_session"
 SESSION_DAYS = 30
+LOGIN_MAX_FAILURES = 5       # failed logins per IP before a lockout
+LOGIN_LOCKOUT = 300          # seconds an IP stays locked out
 MAX_SERVICES = 200           # bound one report's service list
 SERVICE_STATES = ("running", "stopped", "failed", "unknown")
 
@@ -267,6 +269,8 @@ def save_config(cfg):
 DATA = {}
 DATA_LOCK = threading.Lock()
 CFG = {}
+LOGIN_FAILURES = {}          # ip -> [failure count, locked-until epoch]
+LOGIN_LOCK = threading.Lock()
 
 
 class HubHandler(BaseHTTPRequestHandler):
@@ -337,6 +341,35 @@ class HubHandler(BaseHTTPRequestHandler):
     def _authorized_browser(self):
         """Dashboard access: Basic Auth still works, or a login session."""
         return self._authorized() or self._has_session()
+
+    def _client_ip(self):
+        return self.client_address[0] if self.client_address else "?"
+
+    def _login_locked(self):
+        with LOGIN_LOCK:
+            entry = LOGIN_FAILURES.get(self._client_ip())
+            return bool(entry and entry[1] > time.time())
+
+    def _login_failed(self):
+        now = time.time()
+        with LOGIN_LOCK:
+            # Bound memory: forget entries whose lockout has expired.
+            for ip in [key for key, value in LOGIN_FAILURES.items()
+                       if value[1] and value[1] <= now]:
+                del LOGIN_FAILURES[ip]
+            entry = LOGIN_FAILURES.setdefault(self._client_ip(), [0, 0])
+            entry[0] += 1
+            if entry[0] >= LOGIN_MAX_FAILURES:
+                entry[0] = 0
+                entry[1] = now + LOGIN_LOCKOUT
+
+    def _login_succeeded(self):
+        with LOGIN_LOCK:
+            LOGIN_FAILURES.pop(self._client_ip(), None)
+
+    def _too_many_logins(self):
+        self._send(429, b"429 Too Many Login Attempts\n",
+                   headers={"Retry-After": str(LOGIN_LOCKOUT)})
 
     def _session_cookie_header(self, value, max_age):
         parts = ["%s=%s" % (SESSION_COOKIE, value), "Path=/", "HttpOnly",
@@ -414,10 +447,15 @@ class HubHandler(BaseHTTPRequestHandler):
             return
         form = urllib.parse.parse_qs(body.decode("utf-8", "replace"),
                                      keep_blank_values=True)
+        if self._login_locked():
+            self._too_many_logins()
+            return
         if not self._check_credentials(form.get("user", [""])[0],
                                        form.get("password", [""])[0]):
+            self._login_failed()
             self._login_page(error=True)
             return
+        self._login_succeeded()
         max_age = SESSION_DAYS * 24 * 60 * 60
         token = self._session_token(int(time.time()) + max_age)
         self._redirect("/", headers={
@@ -521,7 +559,14 @@ class HubHandler(BaseHTTPRequestHandler):
         if path not in ("/", "/data"):
             self._send(404, b"404 Not Found\n")
             return
+        if self.headers.get("Authorization") and self._login_locked():
+            self._too_many_logins()
+            return
         if not self._authorized_browser():
+            if self.headers.get("Authorization"):
+                # A wrong Basic Auth password counts toward the same
+                # lockout as a wrong login-form password.
+                self._login_failed()
             if path == "/data":
                 # The dashboard script sends the browser back to "/",
                 # which shows the login form.
@@ -529,6 +574,8 @@ class HubHandler(BaseHTTPRequestHandler):
             else:
                 self._login_page()
             return
+        if self.headers.get("Authorization"):
+            self._login_succeeded()
 
         if path == "/data":
             with DATA_LOCK:

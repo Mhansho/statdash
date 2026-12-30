@@ -18,6 +18,7 @@ SPEC.loader.exec_module(statdash)
 class HubTest(unittest.TestCase):
     def setUp(self):
         statdash.DATA.clear()
+        statdash.LOGIN_FAILURES.clear()
         statdash.CFG = {"user": "admin", "password": "secret",
                         "labels": {"web1": "</script><script>alert(1)</script>"}}
         self.server = ThreadingHTTPServer(("127.0.0.1", 0),
@@ -158,6 +159,29 @@ class HubTest(unittest.TestCase):
         status, page = self.request("/")
         self.assertIn('id="tab-services"', page)
         self.assertIn("renderServices", page)
+
+    def test_login_rate_limit_locks_after_five_failures(self):
+        for _ in range(5):
+            status, _headers, _page = self.raw(
+                "POST", "/login", body="user=admin&password=wrong",
+                headers={"Content-Type":
+                         "application/x-www-form-urlencoded"})
+            self.assertEqual(status, 401)
+        # Even the right password is refused during the lockout.
+        status, headers, _page = self.raw(
+            "POST", "/login", body="user=admin&password=secret",
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 429)
+        self.assertIn("Retry-After", headers)
+        # Wrong Basic Auth counts toward the same lockout.
+        statdash.LOGIN_FAILURES.clear()
+        blob = base64.b64encode(b"admin:wrong").decode()
+        for _ in range(5):
+            status, _headers, _body = self.raw(
+                "GET", "/data", headers={"Authorization": "Basic " + blob})
+            self.assertEqual(status, 401)
+        status, _body = self.request("/data")
+        self.assertEqual(status, 429)
 
     def test_oversized_report_body_is_rejected(self):
         status, _ = self.request(

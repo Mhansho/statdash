@@ -9,6 +9,12 @@ and pushes a small report once a minute.
 
 ## Changelog
 
+### 1.1.2
+
+- login rate limit: after 5 failed dashboard logins from one IP
+  (login form or Basic Auth), that IP is locked out for 5 minutes
+  with HTTP 429; a successful login clears the counter
+
 ### 1.1.1
 
 - `sudo statdash update` downloads the newest `statdash.py` from GitHub,
