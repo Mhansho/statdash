@@ -375,6 +375,68 @@ class DomainTest(unittest.TestCase):
         self.assertIn("dash.example.com", content)
         self.assertIn("reverse_proxy 127.0.0.1:8899", content)
 
+    def _enable_domain(self, cfg, answers, setup_ok, busy):
+        import tempfile, os
+        originals = (statdash.CONFIG_PATH, statdash.setup_domain_https,
+                     statdash._port_in_use, statdash._systemctl)
+        printed = []
+        answers = iter(answers)
+        with tempfile.TemporaryDirectory() as tmp:
+            statdash.CONFIG_PATH = os.path.join(tmp, "config.json")
+            statdash.setup_domain_https = lambda *a: setup_ok
+            statdash._port_in_use = lambda port: busy.get(port)
+            statdash._systemctl = lambda *a: None
+            try:
+                result = statdash.enable_domain(
+                    cfg, input_fn=lambda prompt: next(answers),
+                    print_fn=printed.append)
+                saved = statdash.load_config()
+            finally:
+                (statdash.CONFIG_PATH, statdash.setup_domain_https,
+                 statdash._port_in_use, statdash._systemctl) = originals
+        return result, saved, printed
+
+    def test_enable_domain_keeps_agents_and_binds_localhost(self):
+        cfg = {"role": "hub", "port": 8899, "user": "admin",
+               "agents": {"de": {"token_hash": "x"}}}
+        result, saved, printed = self._enable_domain(
+            cfg, ["dash.example.com"], True, {})
+        self.assertEqual(result, 0)
+        self.assertEqual(saved["bind"], "127.0.0.1")
+        self.assertEqual(saved["domain"], "dash.example.com")
+        self.assertIn("de", saved["agents"])
+        self.assertTrue(any("agents must now report" in line
+                            for line in printed))
+
+    def test_enable_domain_failure_reverts_to_port_only(self):
+        cfg = {"role": "hub", "port": 8899, "user": "admin"}
+        result, saved, printed = self._enable_domain(
+            cfg, ["dash.example.com"], False, {})
+        self.assertEqual(result, 1)
+        self.assertNotIn("bind", saved)
+        self.assertNotIn("domain", saved)
+
+    def test_https_port_when_caddy_holds_443(self):
+        original = statdash._port_in_use
+        statdash._port_in_use = lambda port: "caddy"
+        try:
+            self.assertEqual(
+                statdash._choose_https_port(
+                    "dash.example.com", print_fn=lambda line: None),
+                443)
+        finally:
+            statdash._port_in_use = original
+
+    def test_https_port_none_when_443_and_8443_busy(self):
+        original = statdash._port_in_use
+        statdash._port_in_use = lambda port: {443: "xray", 8443: "nginx"}[port]
+        try:
+            self.assertIsNone(
+                statdash._choose_https_port(
+                    "dash.example.com", print_fn=lambda line: None))
+        finally:
+            statdash._port_in_use = original
+
 
 class UpdateTest(unittest.TestCase):
     def fake_download(self, source):

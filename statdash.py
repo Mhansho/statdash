@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "2.1.0"
+__version__ = "2.1.1"
 
 UPDATE_URL = ("https://raw.githubusercontent.com/Mhansho/statdash/"
               "main/statdash.py")
@@ -1167,7 +1167,11 @@ def install_service(role):
     with open(unit_path, "w", encoding="utf-8") as fh:
         fh.write(systemd_unit(role))
     subprocess.run(["systemctl", "daemon-reload"], check=True)
-    subprocess.run(["systemctl", "enable", "--now", SERVICE_NAME], check=True)
+    subprocess.run(["systemctl", "enable", SERVICE_NAME], check=True)
+    # Restart, not just start: re-running setup on a running service must
+    # pick up the new config (port, bind, password) instead of keeping
+    # the old process serving the old settings.
+    subprocess.run(["systemctl", "restart", SERVICE_NAME], check=True)
     install_command()
     print("\nservice %s installed and running" % SERVICE_NAME)
 
@@ -1396,7 +1400,7 @@ def agents_menu(cfg, input_fn=input, print_fn=print):
 
 def main_menu(cfg, role, input_fn=input, print_fn=print):
     options = ["start", "stop", "restart", "status", "logs"]
-    options += ["agents", "add token"] if role == "hub" else ["services"]
+    options += ["agents", "add token", "domain"] if role == "hub" else ["services"]
     options += ["update", "uninstall"]
     while True:
         print_fn("\nstatdash %s  (%s)  [%s]" % (
@@ -1414,6 +1418,8 @@ def main_menu(cfg, role, input_fn=input, print_fn=print):
             agents_menu(load_config(), input_fn, print_fn)
         elif choice == "add token":
             add_token(load_config(), input_fn, print_fn)
+        elif choice == "domain":
+            enable_domain(load_config(), input_fn, print_fn)
         elif choice == "uninstall":
             confirm = input_fn(
                 "Remove statdash from this machine? [y/N]: ").strip().lower()
@@ -1464,6 +1470,14 @@ def control(action="status"):
             print("agents are managed on the hub")
             return 2
         return agents_menu(cfg)
+    elif action == "domain":
+        if role != "hub":
+            print("the domain is set on the hub")
+            return 2
+        if os.geteuid() != 0:
+            print("run it as root:  sudo statdash domain")
+            return 1
+        return enable_domain(cfg)
     elif action in ("add-token", "add_token"):
         if role != "hub":
             print("tokens are created on the hub")
@@ -1476,7 +1490,7 @@ def control(action="status"):
         return update_self()
     elif action not in ("status",):
         print("usage: statdash "
-              "[start|stop|restart|status|logs|agents|add-token|services|update|uninstall]")
+              "[start|stop|restart|status|logs|agents|add-token|domain|services|update|uninstall]")
         return 2
 
     if action == "status" and sys.stdin.isatty() and sys.stdout.isatty():
@@ -1492,7 +1506,14 @@ def control(action="status"):
 
     print("statdash %s  (%s)  [%s]" % (__version__, role, state))
     if role == "hub":
-        print("dashboard: http://<this-server-ip>:%s" % cfg.get("port", DEFAULT_PORT))
+        if cfg.get("domain"):
+            https_port = cfg.get("https_port", 443)
+            site = cfg["domain"] if https_port == 443 else "%s:%d" % (
+                cfg["domain"], https_port)
+            print("dashboard: https://%s" % site)
+        else:
+            print("dashboard: http://<this-server-ip>:%s"
+                  % cfg.get("port", DEFAULT_PORT))
         print("user:      %s" % cfg.get("user", "(no auth)"))
     else:
         print("reporting to: %s  as '%s'" % (cfg.get("hub"), cfg.get("id")))
@@ -1575,15 +1596,98 @@ def setup_domain_https(domain, hub_port, https_port=443):
     except OSError as exc:
         print("could not write %s: %s" % (caddyfile, exc))
         return False
-    result = subprocess.run(["systemctl", "enable", "--now", "caddy"])
-    if result.returncode != 0:
-        result = subprocess.run(["systemctl", "restart", "caddy"])
+    subprocess.run(["systemctl", "enable", "caddy"])
+    # Restart even if Caddy was already running: enable --now would
+    # leave the old config loaded and the new site unserved.
+    result = subprocess.run(["systemctl", "restart", "caddy"])
     if result.returncode != 0:
         print("caddy did not start; check: journalctl -u caddy")
         return False
     print("https ready: https://%s" % site)
     print("the certificate is obtained and renewed automatically")
     return True
+
+
+def _choose_https_port(domain, input_fn=input, print_fn=print):
+    """Pick the https port for domain, or None for port-only.
+
+    443 is used when free, or when Caddy itself holds it (the new site
+    just joins the running Caddy).  Another program on 443 offers 8443
+    when that is free; with both busy there is no https option.
+    """
+    busy = _port_in_use(443)
+    if not busy or busy == "caddy":
+        return 443
+    print_fn("\nport 443 is already used by %s" % busy)
+    busy_8443 = _port_in_use(8443)
+    if busy_8443:
+        print_fn("port 8443 is also used by %s, so https cannot be "
+                 "set up now" % busy_8443)
+        return None
+    print_fn(" 1. Use https port 8443 > %shttps://%s:8443%s"
+             % (DIM, domain, RESET))
+    print_fn(" 2. Port only, no domain")
+    answer = input_fn("Choose 1 or 2 [1]: ").strip()
+    return None if answer == "2" else 8443
+
+
+def _revert_domain(cfg, previous):
+    """Undo a failed domain setup so the dashboard stays reachable."""
+    for key in ("bind", "domain", "https_port"):
+        if key in previous:
+            cfg[key] = previous[key]
+        else:
+            cfg.pop(key, None)
+    save_config(cfg)
+    _systemctl("restart", SERVICE_NAME)
+
+
+def enable_domain(cfg, input_fn=input, print_fn=print):
+    """Put an existing hub behind https://domain, keeping its agents.
+
+    On any failure the previous config is restored and the service
+    restarted, so a bad domain or a failed Caddy install can never
+    leave the hub listening only on localhost with no way in.
+    """
+    if cfg.get("domain"):
+        print_fn("current domain: %s" % cfg["domain"])
+    while True:
+        domain = input_fn(
+            "Domain (e.g. dash.example.com), empty to cancel: "
+        ).strip().lower()
+        if not domain:
+            print_fn("cancelled")
+            return 1
+        if re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", domain):
+            break
+        print_fn("please enter a domain like dash.example.com")
+    print_fn("make sure the DNS record for %s points to this server"
+             % domain)
+    https_port = _choose_https_port(domain, input_fn, print_fn)
+    if https_port is None:
+        print_fn("domain not set; the dashboard stays as it was")
+        return 1
+    previous = {key: cfg[key] for key in ("bind", "domain", "https_port")
+                if key in cfg}
+    cfg["bind"] = "127.0.0.1"
+    cfg["domain"] = domain
+    cfg["https_port"] = https_port
+    save_config(cfg)
+    if not setup_domain_https(domain, cfg.get("port", DEFAULT_PORT),
+                              https_port):
+        _revert_domain(cfg, previous)
+        print_fn("\ndomain setup did not finish; the dashboard is "
+                 "back on port %s as before"
+                 % cfg.get("port", DEFAULT_PORT))
+        return 1
+    _systemctl("restart", SERVICE_NAME)
+    site = domain if https_port == 443 else "%s:%d" % (domain, https_port)
+    print_fn("\nopen  https://%s  and log in as %s"
+             % (site, cfg.get("user", "admin")))
+    print_fn("agents must now report to https://%s -- update the hub "
+             "URL on each existing agent, the old ip:port no longer "
+             "answers" % site)
+    return 0
 
 
 def install_hub():
@@ -1610,18 +1714,11 @@ def install_hub():
             print("please enter a domain like dash.example.com")
         print("make sure the DNS record for %s points to this server"
               % domain)
-        busy = _port_in_use(443)
-        if busy:
-            print("\nport 443 is already used by %s" % busy)
-            print(" 1. Use https port 8443 > %shttps://%s:8443%s"
-                  % (DIM, domain, RESET))
-            print(" 2. Port only, no domain")
-            answer = ask("Choose 1 or 2", "1")
-            if answer == "2":
-                mode = "port"
-                domain = ""
-            else:
-                https_port = 8443
+        https_port = _choose_https_port(domain)
+        if https_port is None:
+            mode = "port"
+            domain = ""
+            https_port = 443
 
     while True:
         port = ask("Dashboard port", str(DEFAULT_PORT))
@@ -1647,6 +1744,16 @@ def install_hub():
 
     cfg = {"role": "hub", "port": port_number, "user": user,
            "password": password, "labels": {}}
+    # Re-running setup on an existing hub must not wipe its agents:
+    # their tokens and labels carry over to the new config.
+    try:
+        existing = load_config()
+    except Exception:
+        existing = {}
+    if existing.get("role") == "hub":
+        for key in ("agents", "labels"):
+            if isinstance(existing.get(key), dict) and existing[key]:
+                cfg[key] = existing[key]
     if domain:
         # Behind the reverse proxy the hub only listens locally, so
         # the raw dashboard port is not reachable from outside.
@@ -1662,8 +1769,13 @@ def install_hub():
             print("\nopen  https://%s  and log in as %s" % (site, user))
             print("agents report to https://%s" % site)
         else:
+            # Never leave a fresh hub bound to localhost with no
+            # https in front of it: fall back to port-only so the
+            # dashboard is reachable and setup can be retried.
+            _revert_domain(cfg, {})
             print("\ndomain setup did not finish; the dashboard is "
-                  "running locally on port %s" % port_number)
+                  "on http://<this-server-ip>:%s for now, run "
+                  "sudo statdash domain to try again" % port_number)
     else:
         print("\nopen  http://<this-server-ip>:%s  and log in as %s"
               % (port_number, user))

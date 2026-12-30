@@ -9,6 +9,20 @@ and pushes a small report once a minute.
 
 ## Changelog
 
+### 2.1.1
+
+- **domain** in the hub menu (or `sudo statdash domain`) puts an
+  existing hub behind https without reinstalling, keeping its agents
+  and tokens; re-running hub setup also preserves them now
+- a failed domain setup no longer strands the hub on localhost: the
+  previous config is restored and the dashboard stays reachable on
+  its port
+- port 443 held by Caddy itself is reused instead of forcing 8443,
+  and 8443 is checked before it is offered; an already-running Caddy
+  is restarted so the new site is actually served
+- re-running setup restarts the service so the new config takes
+  effect, and status shows the https address when a domain is set
+
 ### 2.1.0
 
 - hub setup asks how the dashboard should be reached: **Port only**,
