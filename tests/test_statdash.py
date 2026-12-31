@@ -4,7 +4,9 @@ import importlib.util
 import json
 import pathlib
 import threading
+import time
 import unittest
+import urllib.parse
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -19,6 +21,7 @@ class HubTest(unittest.TestCase):
     def setUp(self):
         statdash.DATA.clear()
         statdash.LOGIN_FAILURES.clear()
+        statdash.REPORT_NONCES.clear()
         statdash.CFG = {"user": "admin", "password": "secret",
                         "labels": {"web1": "</script><script>alert(1)</script>"}}
         self.server = ThreadingHTTPServer(("127.0.0.1", 0),
@@ -199,6 +202,44 @@ class HubTest(unittest.TestCase):
         status, _ = self.request("/report?cpu=5&token=wrong",
                                  data=b"", auth=False)
         self.assertEqual(status, 401)
+
+    def test_signed_report_never_sends_token(self):
+        token = statdash.create_agent_token(statdash.CFG, "iran-server")
+        params = statdash.sign_report(
+            token, {"id": "whatever", "cpu": 5,
+                    "services": "backpack-3-8903:running"})
+        self.assertNotIn("token", params)
+        self.assertNotIn(token, urllib.parse.urlencode(params))
+        path = "/report?" + urllib.parse.urlencode(params)
+        status, _ = self.request(path, data=b"", auth=False)
+        self.assertEqual(status, 200)
+        status, body = self.request("/data")
+        self.assertIn("iran-server", json.loads(body))
+        # The exact same report cannot be replayed.
+        status, _ = self.request(path, data=b"", auth=False)
+        self.assertEqual(status, 403)
+
+    def test_signed_report_rejects_tampering_and_stale_reports(self):
+        token = statdash.create_agent_token(statdash.CFG, "iran-server")
+        params = statdash.sign_report(token, {"id": "x", "cpu": 5})
+        tampered = dict(params, cpu="99")
+        status, _ = self.request(
+            "/report?" + urllib.parse.urlencode(tampered),
+            data=b"", auth=False)
+        self.assertEqual(status, 403)
+        wrong = statdash.sign_report("not-the-token", {"id": "x", "cpu": 5})
+        status, _ = self.request(
+            "/report?" + urllib.parse.urlencode(wrong),
+            data=b"", auth=False)
+        self.assertEqual(status, 403)
+        stale = statdash.sign_report(
+            token, {"id": "x", "cpu": 5},
+            ts=int(time.time()) - statdash.REPORT_SIGNATURE_WINDOW - 1)
+        status, _ = self.request(
+            "/report?" + urllib.parse.urlencode(stale),
+            data=b"", auth=False)
+        self.assertEqual(status, 403)
+        self.assertNotIn("iran-server", statdash.DATA)
 
     def test_oversized_report_body_is_rejected(self):
         status, _ = self.request(

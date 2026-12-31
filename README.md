@@ -9,6 +9,15 @@ and pushes a small report once a minute.
 
 ## Changelog
 
+### 2.2.0
+
+- agents sign each report with HMAC-SHA256 instead of sending their
+  token: the token itself never travels, a captured report cannot be
+  altered, and its timestamp plus single-use nonce stop it being
+  replayed. Existing tokens keep working — the hub verifies with the
+  token hash it already stores — and older agents that still send
+  their token keep reporting until they update
+
 ### 2.1.1
 
 - **domain** in the hub menu (or `sudo statdash domain`) puts an
@@ -263,10 +272,11 @@ dashboard shows them next to each percentage.
 
 ## Security notes
 
-- the agent endpoint is authenticated with the same Basic credentials as the
-  page; put the hub behind a TLS-terminating proxy (or a VPN / private
-  network) if you do not want credentials and readings travelling in clear
-  text
+- agent reports are HMAC-signed with the per-agent token, so the token
+  itself is never sent; legacy agents still use the dashboard Basic
+  credentials. Put the hub behind https (see the domain setup) or a
+  VPN / private network if you do not want readings travelling in
+  clear text
 - `/etc/statdash/config.json` is created mode 600 because it holds the
   password
 - the hub is a small threaded server meant for a handful of nodes; do not

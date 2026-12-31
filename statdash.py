@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- constants
 
-__version__ = "2.1.1"
+__version__ = "2.2.0"
 
 UPDATE_URL = ("https://raw.githubusercontent.com/Mhansho/statdash/"
               "main/statdash.py")
@@ -60,6 +60,8 @@ SESSION_DAYS = 30
 LOGIN_MAX_FAILURES = 5       # failed logins per IP before a lockout
 LOGIN_LOCKOUT = 300          # seconds an IP stays locked out
 MAX_SERVICES = 200           # bound one report's service list
+REPORT_SIGNATURE_WINDOW = 300  # seconds a signed report stays valid
+MAX_REPORT_NONCES = 10000    # bound replay-protection memory on the hub
 SERVICE_STATES = ("running", "stopped", "failed", "unknown")
 CADDYFILE = "/etc/caddy/Caddyfile"
 
@@ -293,6 +295,96 @@ def agent_for_token(cfg, token):
     return None
 
 
+# Signed reports: the agent proves it holds its token without sending
+# the token itself. The HMAC key is the token's SHA-256 digest, which
+# is exactly what the hub already stores, so existing tokens keep
+# working and the hub still never stores a usable token. A timestamp
+# bounds how long a captured report can be replayed, and a random
+# nonce makes each report single-use inside that window.
+REPORT_NONCES = {}           # (identity, nonce) -> expiry epoch
+REPORT_NONCES_LOCK = threading.Lock()
+
+
+def _report_signature(key_hex, params):
+    canonical = urllib.parse.urlencode(sorted(
+        (str(key), str(value)) for key, value in params.items()))
+    message = ("statdash-report-v1\n" + canonical).encode()
+    return hmac.new(bytes.fromhex(key_hex), message,
+                    hashlib.sha256).hexdigest()
+
+
+def sign_report(token, params, ts=None, nonce=None):
+    """Return report params signed with the agent token (not sent)."""
+    signed = {str(key): str(value) for key, value in params.items()}
+    signed.pop("token", None)
+    signed.pop("sig", None)
+    signed["ts"] = str(int(time.time()) if ts is None else int(ts))
+    signed["nonce"] = nonce or secrets.token_urlsafe(18)
+    signed["sig"] = _report_signature(_token_hash(token), signed)
+    return signed
+
+
+def _signed_report_identity(cfg, params, now=None):
+    """Verify a signed report.
+
+    Returns (agent_name, False) for a per-agent token, (None, True)
+    for the legacy shared token, or None when the signature, the
+    timestamp or the nonce does not check out. The nonce is only
+    claimed by _claim_report_nonce once the caller has also passed
+    any other check, so a rejected attempt cannot burn it.
+    """
+    if "token" in params:
+        return None
+    signature = str(params.get("sig", ""))
+    nonce = str(params.get("nonce", ""))
+    if not re.fullmatch(r"[0-9a-f]{64}", signature):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,64}", nonce):
+        return None
+    try:
+        ts = int(params.get("ts", ""))
+    except (TypeError, ValueError):
+        return None
+    now = int(time.time()) if now is None else int(now)
+    if abs(now - ts) > REPORT_SIGNATURE_WINDOW:
+        return None
+    unsigned = {key: value for key, value in params.items()
+                if key != "sig"}
+    # Check every agent so timing does not reveal which one matched.
+    matched = None
+    for name, info in (cfg.get("agents") or {}).items():
+        key_hex = str(info.get("token_hash", "")) \
+            if isinstance(info, dict) else ""
+        if not re.fullmatch(r"[0-9a-f]{64}", key_hex):
+            continue
+        if hmac.compare_digest(
+                _report_signature(key_hex, unsigned), signature):
+            matched = name
+    if matched is not None:
+        return matched, False
+    shared = cfg.get("token")
+    if shared and hmac.compare_digest(
+            _report_signature(_token_hash(shared), unsigned), signature):
+        return None, True
+    return None
+
+
+def _claim_report_nonce(identity, params, now=None):
+    """Record a signed report's nonce; False when it was replayed."""
+    now = int(time.time()) if now is None else int(now)
+    key = (str(identity), str(params.get("nonce", "")))
+    with REPORT_NONCES_LOCK:
+        expired = [seen for seen, expiry in REPORT_NONCES.items()
+                   if expiry < now]
+        for seen in expired:
+            del REPORT_NONCES[seen]
+        if key in REPORT_NONCES or len(REPORT_NONCES) >= MAX_REPORT_NONCES:
+            return False
+        REPORT_NONCES[key] = int(params.get("ts", now)) \
+            + REPORT_SIGNATURE_WINDOW
+        return True
+
+
 # --------------------------------------------------------------------- hub
 
 DATA = {}
@@ -512,9 +604,31 @@ class HubHandler(BaseHTTPRequestHandler):
                 CFG["agents"] = fresh["agents"]
         except Exception:
             pass
-        agent_name = agent_for_token(CFG, token)
-        if agent_name:
-            node_id = agent_name
+        if "sig" in query:
+            # Signed report: the token itself never travels. Reject
+            # duplicated parameters so what was signed is unambiguous.
+            if any(len(values) != 1 for values in query.values()):
+                self._send(403, b"403 Forbidden\n")
+                return
+            params = {key: values[0] for key, values in query.items()}
+            identity = _signed_report_identity(CFG, params)
+            if identity is None:
+                self._send(403, b"403 Forbidden\n")
+                return
+            agent_name, shared_token = identity
+            if shared_token and not self._authorized():
+                self._need_auth()
+                return
+            if not _claim_report_nonce(agent_name or "shared", params):
+                self._send(403, b"403 Forbidden\n")
+                return
+            node_id = agent_name or "".join(
+                ch for ch in query.get("id", [""])[0].strip()[:32]
+                if ch.isprintable()) or "unknown"
+        elif agent_for_token(CFG, token):
+            # Older agents still send their token; they keep working
+            # until they update, then sign instead.
+            node_id = agent_for_token(CFG, token)
         elif self._authorized():
             # Legacy agents still report with the dashboard credentials,
             # plus the optional shared token when one is configured.
@@ -1100,7 +1214,8 @@ def run_agent():
                 query["hidden"] = ",".join(
                     "%s:%s" % (item["name"], item["state"]) for item in hidden)
             if token:
-                query["token"] = token
+                # Sign the report; the token itself is never sent.
+                query = sign_report(token, query)
             url = "%s/report?%s" % (hub, urllib.parse.urlencode(query))
             request = urllib.request.Request(url, data=b"")   # data => POST
             if auth_header:
